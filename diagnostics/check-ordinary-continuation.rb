@@ -4,6 +4,8 @@
 # mode verifies identical tokens and identical termination (count or EOG position).
 require 'json'
 require 'open3'
+require 'optparse'
+require_relative 'ordinary_schedule'
 
 module OrdinaryContinuation
   SUMMARY_PREFIX = 'reference-greedy summary: '.freeze
@@ -76,7 +78,18 @@ module OrdinaryContinuation
 end
 
 if $PROGRAM_NAME == __FILE__
-  abort "usage: #{$0} MODEL TOKENS REFERENCE_GREEDY GPU REQUESTED MODE" unless ARGV.size == 6
+  experimental = false
+  schedule = 'production'
+  parser = OptionParser.new do |o|
+    o.banner = "usage: #{$0} [--experimental] [--schedule MODE] MODEL TOKENS REFERENCE_GREEDY GPU REQUESTED MODE"
+    o.on('--experimental',
+         'Allow experimental diagnostic kernel configurations') do
+      experimental = true
+    end
+    o.on('--schedule MODE', OrdinarySchedule::MODES) { |v| schedule = v }
+  end
+  parser.parse!
+  abort parser.to_s unless ARGV.size == 6
   model_path, tokens_path, reference_exe, gpu_arg, requested_arg, mode = ARGV
   begin
     gpu = Integer(gpu_arg,10)
@@ -87,17 +100,23 @@ if $PROGRAM_NAME == __FILE__
     abort error.message
   end
 
+  # The release policy is a CLI contract: enforce it before loading the model
+  # or any native backend, so rejections are fast and testable without a build.
+  require_relative '../lib/citron/release_policy'
+  capacity = 32768
+  Citron::ReleasePolicy.configure!(context: capacity, batch: nil, draft: nil, looped: nil,
+    langfix: false, experimental: experimental, host: nil, allow_remote: false)
+
   require_relative '../lib/citron/generation'
   require_relative '../lib/citron/sampling'
-  require_relative '../lib/citron/release_policy'
 
   model = Citron::GGUF.new(model_path)
   bytes = File.binread(tokens_path)
   abort 'invalid token stream' if bytes.empty? || bytes.bytesize % 4 != 0
   ids = bytes.unpack('l<*')
-  capacity = 32768
-  Citron::ReleasePolicy.configure!(context: capacity, batch: nil, draft: nil, looped: nil,
-    langfix: false, experimental: false, host: nil, allow_remote: false)
+  # Prefill needs at least one token; a single-token stream has no valid
+  # prefill and empty-prefill support is not established for these diagnostics.
+  abort 'token stream needs at least 2 tokens (prefill requires one token)' if ids.size < 2
   Citron::Generation.validate_model(model, capacity)
   vocab_size = model.tensors.fetch('output.weight').dims.last
   abort 'invalid token ID' unless ids.all? { |id| id.between?(0,vocab_size-1) }
@@ -126,7 +145,7 @@ if $PROGRAM_NAME == __FILE__
       lifetime = Citron::Compute::Lifetime.new
       begin
         Citron::Qwen4Verifier.open(model, capacity, gpu_index: gpu, batch: batch,
-          prompt_tokens: ids.size - 1, candidates: 1, sampling: sampling, ordinary: true,
+          prompt_tokens: OrdinarySchedule.prompt_tokens(schedule, ids.size - 1), candidates: 1, sampling: sampling, ordinary: true,
           device_features: true, split_ffn: false, lifetime: lifetime) do |target|
           widths = Hash.new(0)
           target.prefill(ids[0...-1]) { |_, width| widths[width] += 1 }
@@ -148,6 +167,7 @@ if $PROGRAM_NAME == __FILE__
           end
           production = {'ids'=>actual,'emitted'=>actual.size,'termination'=>termination}
           result = OrdinaryContinuation.compare(reference:reference,production:production,requested:requested,mode:mode)
+          result[:schedule] = schedule
           result[:batch] = batch
           result[:dispatch_widths] = widths
           failed ||= !result[:parity]

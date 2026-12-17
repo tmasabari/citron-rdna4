@@ -4,6 +4,7 @@
 require 'optparse'
 require 'digest'
 require 'json'
+require_relative 'ordinary_schedule'
 module OrdinaryBatchAudit
   module_function
   def candidates(bytes)
@@ -23,11 +24,18 @@ module OrdinaryBatchAudit
   end
 end
 if $PROGRAM_NAME==__FILE__
+  experimental = false
   gpu=nil
   capacity=32768
-  lengths=[23,33,4097]
+  lengths=[24,33,34,4097,4098]
+  schedule='production'
   parser=OptionParser.new do |o|
-    o.banner="Usage: ruby diagnostics/check-ordinary-batch.rb --gpu INDEX [--lengths 23,33,4097] MODEL.gguf TOKENS.bin"
+    o.on('--experimental',
+        'Allow experimental diagnostic kernel configurations') do
+      experimental = true
+    end
+    o.on('--schedule MODE', OrdinarySchedule::MODES) { |v| schedule=v }
+    o.banner="Usage: ruby diagnostics/check-ordinary-batch.rb [--experimental] [--schedule MODE] [--gpu INDEX] [--context-size N] [--lengths LIST] MODEL.gguf TOKENS.bin"
     o.on('--gpu INDEX',Integer) { |n| gpu=n }
     o.on('--context-size N',Integer) { |n| capacity=n }
     o.on('--lengths LIST',Array) { |v| lengths=v.map { |n| Integer(n,10) }.uniq }
@@ -35,11 +43,13 @@ if $PROGRAM_NAME==__FILE__
   parser.parse!
   abort parser.to_s unless ARGV.size==2 && gpu && gpu>=0 && capacity.between?(1,65536) &&
     !lengths.empty? && lengths.all? { |n| n.between?(2,capacity) }
-  require_relative '../lib/citron/generation'
-  require_relative '../lib/citron/sampling'
+  # The release policy is a CLI contract: enforce it before loading the model
+  # or any native backend, so rejections are fast and testable without a build.
   require_relative '../lib/citron/release_policy'
   Citron::ReleasePolicy.configure!(context:capacity,batch:nil,draft:nil,looped:nil,langfix:false,
-    experimental:false,host:nil,allow_remote:false)
+    experimental:experimental,host:nil,allow_remote:false)
+  require_relative '../lib/citron/generation'
+  require_relative '../lib/citron/sampling'
   model=Citron::GGUF.new(ARGV[0])
   Citron::Generation.validate_model(model,capacity)
   bytes=File.binread(ARGV[1])
@@ -60,7 +70,7 @@ if $PROGRAM_NAME==__FILE__
     [1,32,4096].each do |batch|
       lifetime=Citron::Compute::Lifetime.new
       begin
-        Citron::Qwen4Verifier.open(model,capacity,gpu_index:gpu,batch:batch,prompt_tokens:length-1,
+        Citron::Qwen4Verifier.open(model,capacity,gpu_index:gpu,batch:batch,prompt_tokens:OrdinarySchedule.prompt_tokens(schedule,length-1),
           candidates:20,sampling:sampling,ordinary:true,device_features:true,split_ffn:false,lifetime:lifetime) do |target|
           widths=Hash.new(0)
           target.prefill(sequence[0...-1]) { |_,width| widths[width]+=1 }
@@ -70,7 +80,7 @@ if $PROGRAM_NAME==__FILE__
           abort 'expected 20 candidates' unless row.bytesize==160
           OrdinaryBatchAudit.candidates(row)
           outputs[batch]=row
-          puts JSON.generate(event:'batch_probe',length:length,batch:batch,dispatch_widths:widths,
+          puts JSON.generate(event:'batch_probe',schedule:schedule,length:length,batch:batch,dispatch_widths:widths,
             fixture_sha256:Digest::SHA256.hexdigest(sequence.pack('l<*')),cyclic_extension:length>ids.size)
         end
       ensure
@@ -80,7 +90,7 @@ if $PROGRAM_NAME==__FILE__
     [32,4096].each do |batch|
       result=OrdinaryBatchAudit.compare(outputs.fetch(1),outputs.fetch(batch))
       failures+=1 unless result[:top1_equal]
-      puts JSON.generate(event:'comparison',length:length,batch:batch,**result)
+      puts JSON.generate(event:'comparison',schedule:schedule,length:length,batch:batch,**result)
     end
   end
   abort "#{failures} scalar/batch top-1 mismatches; investigate without relaxing thresholds" unless failures.zero?
