@@ -1,0 +1,458 @@
+diff --git a/benchmark.md b/benchmark.md
+index 0258276..81070f1 100644
+--- a/benchmark.md
++++ b/benchmark.md
+@@ -82,6 +82,25 @@ R3 matrix at 8d9471b (reused for the frozen release after production-source cont
+ 
+ Selected observations, not matched speedups: Citron-RDNA4 prefill is the 22K EX05 probe and decode is the 4K-output synthetic probe; Strata is separately reported single-slot INT8 KV prefill and patched Q4_0 KV + MTP decode; upstream is RX 7900 XTX adaptive DFlash2 (English / Python). Model packing, PLE, KV quantization, sampling, prompt and output lengths differ. Strata leads observed prefill; no universal decode or cross-GPU speedup claim. See [comparison protocol](docs/VALIDATION.md#benchmark-comparison-methodology) and [pinned upstream benchmark](https://github.com/kazuho/citron/blob/1dae5ce55c21ef3165d47774005605222fc0f6f6/benchmark.md).
+ 
++## 7. P8K INT8 prefill — experimental, not enabled
++
++Measured on RX 9070 (gfx1201, RADV) with the validated Qwen4-35B-A3B
++GSQ-RCO IQ3_XXS model, 32K/4096 ordinary profile, greedy, seed 42, limit 16,
++one repeat per cell (warmups 0). These are screening measurements, not a
++release gate, and the INT8 path is disabled by default.
++
++| Path | Prefill tok/s | Decode tok/s | Note |
++|---|---|---|---|
++| FP16 WMMA (default) | 3818 / 3852 / 3854 | 120–160 | matched baseline cells |
++| INT8 DP4A (opt-in, disabled) | 2902 / 3162 / 3181 | 105–160 | 17–24% slower; divergent output |
++
++The INT8 shader uses DP4A because the pinned glslang cannot express int8xint8
++with int32 cooperative-matrix accumulation; device capability reporting
++(P8K-01A) does not imply compiler support. The 8,000 tok/s target was not met.
++The 16K/32 ordinary profile uses a different FFN kernel (`qwen4_segment_prompt`)
++and is not covered by this shader. See [STATE.md](STATE.md) P8K for the full
++record, blockers and the validation acknowledgement required to enable the path.
++
+ ## Reproduce and inspect evidence
+ 
+ - [Tested model setup](docs/GUIDE.md#tested-model-setup) · [Physical validation and reproduction](docs/VALIDATION.md#physical-validation-and-reproduction) · [Experimental launcher](docs/EXPERIMENTS.md#recommended-dflash2--pf08-candidate-parameters).
+diff --git a/docs/STATE.md b/docs/STATE.md
+index e4ba17e..cfb1817 100644
+--- a/docs/STATE.md
++++ b/docs/STATE.md
+@@ -89,6 +89,69 @@ fixtures, hardware or driver change.
+ 
+ Final R4 evidence: frozen candidate standalone shutdown/restart and 64K-configured 30-minute soak passed; exact post-exit memory baselines restored and no sampled VRAM/GTT growth. This is not certification of untested modes or real driver OOM/device loss.
+ 
++## P8K INT8 prefill — implementation and validation record (2026-12-19)
++
++Scope: native Vulkan INT8 routed expert FFN for the validated Qwen4-35B-A3B
++GSQ-RCO IQ3_XXS model on RX 9070 (gfx1201), target 8,000 cold prefill tok/s at
++8K–16K. FP8, INT4, mandatory requantization and DFlash2/decode changes are out
++of scope. FP16 remains the default and is unchanged.
++
++**Delivered in this patch**
++
++- `shaders/qwen4_routed_int8.comp` — routed gate/up FFN with signed INT8 codes,
++  `dotPacked4x8EXT` (V_DOT4) INT32 partials, per-32 weight/activation scale
++  products applied in FP32, IQ3_XXS/IQ3_S only, Q8 packed and FP32 outputs,
++  64 rows x 64 jobs per workgroup, uniform barriers, inactive-job guards.
++- Build/workspace registration (`ext/citron/shaders.mk`), policy
++  (`CITRON_RDNA4_PREFILL_MATH=int8|auto|fp16`, default fp16), and a segmented
++  routed-path selection in `lib/citron/qwen4.rb`.
++- Portable tests `test/prefill_int8_test.rb` (selection, format gating, explicit
++  validation acknowledgement) and the existing suites remain green.
++
++**Toolchain finding (blocks native INT8 WMMA)**
++
++The pinned glslang 16.1/16.2 cannot express INT8 x INT8 with an INT32
++cooperative-matrix accumulator: `coopMatStore` and element access for an `int`
++accumulator are rejected, and mixed int8/int32 `coopMatMulAdd` has no usable
++store/element-access overload. The device does report the signed INT8/INT32
++subgroup tuple (P8K-01A), so the limitation is the compiler, not the hardware.
++A compiler/toolchain with mixed-type cooperative-matrix support is required for
++the WMMA variant; the delivered DP4A path is the only GLSL-expressible native
++INT8 product.
++
++**Measured (32K/4096, p32k/p32k-repeat fixtures, greedy, seed 42, limit 16,
++warmups 0, one repeat per cell, RX 9070 / RADV 26.2.x)**
++
++| Path | Prefill tok/s | Decode tok/s | Output vs FP16 |
++|---|---|---|---|
++| FP16 WMMA (default) | 3818 / 3852 / 3854 | 120–160 | reference |
++| INT8 DP4A (opt-in, pre-fix and post-activation-sign-fix) | 2902 / 3162 / 3181 | 105–160 | divergent |
++
++INT8 DP4A is 17–24% slower than the FP16 baseline at this configuration: DP4A
++has roughly 4x lower per-MAC throughput than FP16 WMMA and the kernel retains
++per-K-block packed-weight reconstruction. The 8,000 tok/s target was not met;
++the best measured FP16 prefill remains ~3.85K tok/s at 32K/4096.
++
++**Coverage and status**
++
++- The INT8 shader is selected only for prefill batch >= 4096 (the 32K/4096 and
++  64K/4096 profiles). The 16K/32 ordinary profile uses `qwen4_segment_prompt`
++  and is not covered; extending INT8 there is a separate kernel.
++- The DP4A build produced divergent outputs on the validated model and is
++  therefore **not enabled for production**; `int8_routed_shader` requires an
++  explicit validation acknowledgement and returns nil without it. FP16 default
++  behavior is unchanged.
++- Not validated: end-to-end 8K–16K INT8 throughput, decode/DFlash2 regression
++  under INT8, 128K/256K behavior, memory attribution. No performance or quality
++  gate is claimed for the INT8 path.
++
++**Blockers to a validated 8,000 tok/s result:** (1) a GLSL/SPIR-V toolchain that
++can express int8xint8 with int32 accumulation for native INT8 WMMA; (2) a DP4A
++kernel with a prepared INT8 weight layout (P8K-13) and reduced per-block
++reconstruction if DP4A is retained; (3) INT8 coverage of the batch-32
++segmented FFN used by 8K–16K profiles; (4) resolution of the observed output
++divergence before any production selection.
++
+ ## Evidence and work tracking
+ 
+ - [Full release ledger at the final PR #13 source tree](https://github.com/tmasabari/citron-rdna4/blob/83dea1ba76c84471843b6fde40f2bdd94b96dd19/docs/release/STATUS.md): exact fixtures, hashes, timings, source distinctions, unsuccessful runs, and limitations. Preserve the record; do not copy its chronological narrative into this file.
+diff --git a/ext/citron/shaders.mk b/ext/citron/shaders.mk
+index 8b2a600..8fd7a7a 100644
+--- a/ext/citron/shaders.mk
++++ b/ext/citron/shaders.mk
+@@ -161,7 +161,7 @@ build/qwen4_projection_prompt.spv: shaders/qwen4_projection_prompt.comp shaders/
+ 
+ QWEN4_PREFILL_SHADERS = build/qwen4_sparse_qk.spv build/qwen4_sparse_value.spv build/qwen4_sparse_end.spv build/qwen4_scores_prompt.spv
+ 
+-QWEN4_PREFILL_SHADERS += build/qwen4_recurrent_pack.spv build/qwen4_mixer_down.spv build/qwen4_delta_wave.spv build/qwen4_sparse_matrix.spv build/qwen4_sparse_matrix_end.spv build/qwen4_dense_wmma.spv build/qwen4_routed_wmma.spv build/qwen4_scores_matrix.spv build/qwen4_combine_norm.spv
++QWEN4_PREFILL_SHADERS += build/qwen4_routed_int8.spv build/qwen4_recurrent_pack.spv build/qwen4_mixer_down.spv build/qwen4_delta_wave.spv build/qwen4_sparse_matrix.spv build/qwen4_sparse_matrix_end.spv build/qwen4_dense_wmma.spv build/qwen4_routed_wmma.spv build/qwen4_scores_matrix.spv build/qwen4_combine_norm.spv
+ all: $(QWEN4_PREFILL_SHADERS)
+ 
+ $(QWEN4_PREFILL_SHADERS): build/%.spv: shaders/%.comp | build
+@@ -174,6 +174,7 @@ build/qwen4_scores_short.spv: shaders/qwen4_scores_prompt.comp shaders/private_w
+ build/qwen4_recurrent_pack.spv: shaders/wave_sum64.glsl shaders/private_words.glsl
+ build/qwen4_combine_norm.spv: shaders/wave_sum64.glsl
+ build/qwen4_routed_wmma.spv: shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl
++build/qwen4_routed_int8.spv: shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl
+ 
+ all: build/qwen4_cutoff_prompt.spv
+ 
+@@ -255,7 +256,7 @@ WORKSPACE_SHADERS = qwen4_dense_wmma_direct qwen4_backbone_wmma_direct qwen4_rou
+     qwen4_norm_prepare qwen4_combine_norm qwen4_projection_prompt qwen4_panel1_prompt qwen4_panel2_prompt qwen4_panel4_prompt \
+     qwen4_delta_prompt qwen4_delta_wave qwen4_router8_prompt qwen4_segment_prompt qwen4_router_prompt qwen4_transpose_input \
+     qwen4_half_planes_prompt qwen4_pool_prompt qwen4_scores_prompt qwen4_scores_short qwen4_scores_matrix qwen4_cutoff_prompt qwen4_sparse_qk \
+-    qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_matrix_end qwen4_mixer_down qwen4_recurrent_pack qwen4_dense_wmma qwen4_backbone_wmma qwen4_hc_wmma qwen4_small_wmma qwen4_routed_wmma $(VERIFY_FFN) qwen4_ffn_input qwen4_ffn_gate qwen4_ffn_down qwen4_norm_decode qwen4_norm_scalar qwen4_delta_scalar \
++    qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_matrix_end qwen4_mixer_down qwen4_recurrent_pack qwen4_dense_wmma qwen4_backbone_wmma qwen4_hc_wmma qwen4_small_wmma qwen4_routed_wmma qwen4_routed_int8 $(VERIFY_FFN) qwen4_ffn_input qwen4_ffn_gate qwen4_ffn_down qwen4_norm_decode qwen4_norm_scalar qwen4_delta_scalar \
+     qwen4_verify_delta qwen4_delta_commit qwen4_delta_parity_input qwen4_delta_parity_verify qwen4_delta_parity_commit qwen4_attention_prompt qwen4_verify_partial qwen4_verify4 qwen4_verify2 qwen4_expert_prompt qwen4_expert_tile4 qwen4_expert_tile16 \
+     qwen4_mix_q8 qwen4_cutoff qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt qwen4_routed16_prompt qwen4_projection32_prompt
+ all: $(addprefix build/workspace/,$(addsuffix .spv,$(WORKSPACE_SHADERS)))
+diff --git a/lib/citron/prefill_policy.rb b/lib/citron/prefill_policy.rb
+index 83f1d80..c3b28e6 100644
+--- a/lib/citron/prefill_policy.rb
++++ b/lib/citron/prefill_policy.rb
+@@ -99,6 +99,34 @@ module Citron
+        routed:"qwen4_routed_wmma#{routed_suffix}"}.freeze
+     end
+ 
++    # Native INT8 routed FFN (P8K). Explicit opt-in only: the pinned GLSL
++    # toolchain cannot express int8xint8 with an int32 cooperative-matrix
++    # accumulator, so this path uses DP4A (dotPacked4x8EXT) and supports the
++    # grid formats with a single per-32 scale (IQ3_XXS/IQ3_S). 'auto' stays on
++    # FP16 until performance and quality gates are recorded.
++    INT8_ROUTED_FORMATS = [18, 21].freeze # G_IQ3XXS, G_IQ3S
++
++    def self.prefill_math(env = ENV)
++      value = env.fetch('CITRON_RDNA4_PREFILL_MATH','fp16').to_s
++      unless %w[fp16 int8 auto].include?(value)
++        raise ArgumentError, 'CITRON_RDNA4_PREFILL_MATH must be fp16, int8 or auto'
++      end
++      value
++    end
++
++    def self.int8_routed_shader(first_format, second_format, env = ENV)
++      # Disabled by default: the DP4A build produced divergent output on the
++      # validated 32K/4096 configuration and does not cover the 16K/32 profile
++      # (qwen4_segment_prompt). See docs/STATE.md P8K section. The selection
++      # requires an explicit validation acknowledgement before use.
++      return nil unless env['CITRON_RDNA4_PREFILL_INT8_VALIDATED'] == '1'
++      return nil unless prefill_math(env) == 'int8'
++      fmt=(first_format & 255)-32
++      return nil unless INT8_ROUTED_FORMATS.include?(fmt)
++      return nil if second_format!=0 && !INT8_ROUTED_FORMATS.include?((second_format & 255)-32)
++      'qwen4_routed_int8'
++    end
++
+     def self.kernel_choice(key, choices, default, env = ENV)
+       value = env.fetch(key,default)
+       raise ArgumentError, "#{key} must be one of #{choices.join(', ')}" unless choices.include?(value)
+diff --git a/lib/citron/qwen4.rb b/lib/citron/qwen4.rb
+index c2eaa9f..c40b6bf 100644
+--- a/lib/citron/qwen4.rb
++++ b/lib/citron/qwen4.rb
+@@ -168,7 +168,7 @@ module Citron
+     end
+ 
+     def variant_loader(shader)
+-      return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_backbone_wmma64 qwen4_backbone_wmma_direct qwen4_routed_wmma qwen4_routed_wmma_k32 qwen4_routed_wmma_direct qwen4_routed_wmma_stream qwen4_routed_wmma_direct_stream tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
++      return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_backbone_wmma64 qwen4_backbone_wmma_direct qwen4_routed_wmma qwen4_routed_wmma_k32 qwen4_routed_wmma_direct qwen4_routed_wmma_stream qwen4_routed_wmma_direct_stream qwen4_routed_int8 tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
+       super
+     end
+ 
+@@ -702,7 +702,7 @@ module Citron
+           args[15] = @expert_order
+           if @matrix_expert_formats.include?(first & 255) && (second.zero? || @routed_quant.key?(args[2]))
+             args[6] = @routed_quant.fetch(args[2]) unless second.zero?
+-            shader = @prefill_wmma.fetch(:routed)
++            shader = PrefillPolicy.int8_routed_shader(first,second) || @prefill_wmma.fetch(:routed)
+             projection = prompt_kernel(shader,[first,second])
+             @prompt_dispatches << [projection,encode_dispatch(args),args[9]/64,segments]
+             return
+diff --git a/shaders/qwen4_routed_int8.comp b/shaders/qwen4_routed_int8.comp
+new file mode 100644
+index 0000000..4ba11bb
+--- /dev/null
++++ b/shaders/qwen4_routed_int8.comp
+@@ -0,0 +1,196 @@
++#version 460
++#extension GL_KHR_memory_scope_semantics : require
++#extension GL_EXT_integer_dot_product : require
++#extension GL_EXT_control_flow_attributes : require
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_clustered : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++// Native INT8 routed expert FFN: signed INT8 codes, exact INT32 partials and
++// per-32 weight/activation scale products applied in FP32. The pinned GLSL
++// toolchain cannot express int8 x int8 with an int32 cooperative-matrix
++// accumulator (verified: coopMatStore/element access for int accumulators is
++// rejected), so the inner product uses dotPacked4x8EXT (V_DOT4 on RDNA3/4).
++// Dispatch must restrict this shader to IQ3_XXS/IQ3_S with per-32 scales;
++// every other format falls back to FP16.
++layout(local_size_x=128) in;
++layout(binding=0,std430) buffer Arena {uint w[];};
++layout(constant_id=0) const uint first_format=44;
++layout(constant_id=1) const uint second_format=44;
++layout(constant_id=2) const uint mask_private=0;
++layout(constant_id=3) const uint mask_shared=0;
++layout(constant_id=4) const uint rdna4_fragments=0;
++layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order;} p;
++
++#include "tile_dot.glsl"
++
++const uint ROWS_PER_WG=64;
++const uint JOBS_PER_WG=64;
++const uint K_CHUNK=32;
++const uint ROWS_PER_LANE=4;
++const uint JOBS_PER_LANE=8;
++
++shared uint codes[2][ROWS_PER_WG][8];
++shared float wscale[2][ROWS_PER_WG];
++shared float ascale[JOBS_PER_WG];
++shared uint acts[JOBS_PER_WG][8];
++shared float hvals[ROWS_PER_WG][JOBS_PER_WG];
++shared uint jobs[JOBS_PER_WG];
++
++uint token_for(uint pos) {
++    uint job=jobs[pos];
++    return p.slot_input!=0 ? job : job/p.used;
++}
++
++float scale_for(uint fmt,QuantBlock block) {
++    if(fmt==G_IQ3XXS) return block.d*block.factors.x*0.5;
++    if(fmt==G_IQ3S) return block.d*block.factors.x;
++    return block.d*block.factors.x;
++}
++
++void stage_kblock(uint expert,uint kb,uint blocks) {
++    uint tid=gl_LocalInvocationIndex;
++    uint row=tid%ROWS_PER_WG;
++    uint matrix=tid/ROWS_PER_WG;
++    uint tile_index=(gl_WorkGroupID.x*ROWS_PER_WG+row)*blocks+kb;
++    uint base=(matrix==0 ? p.a : p.b)+expert*(matrix==0 ? p.first_stride : p.second_stride);
++    uint fmt=(matrix==0 ? first_format : second_format)&255u;
++    fmt-=32;
++    QuantBlock block;
++    load_quant_block(base,fmt,tile_index,block);
++    for(uint j=0;j<8;j++) codes[matrix][row][j]=block.codes[j];
++    wscale[matrix][row]=scale_for(fmt,block);
++    if(tid<JOBS_PER_WG) {
++        uint token=token_for(tid);
++        uint q=p.qx+(token*blocks+kb)*10;
++        ascale[tid]=uintBitsToFloat(w[q]);
++        acts[tid][0]=w[q+1]; acts[tid][1]=w[q+2]; acts[tid][2]=w[q+3]; acts[tid][3]=w[q+4];
++        acts[tid][4]=w[q+5]; acts[tid][5]=w[q+6]; acts[tid][6]=w[q+7]; acts[tid][7]=w[q+8];
++    }
++}
++
++void main() {
++    uint desc=w[p.order+gl_WorkGroupID.y];
++    uint n=desc>>24;
++    if(n==0) return;
++    uint tid=gl_LocalInvocationIndex;
++    uint offset=p.order+gl_NumWorkGroups.y+(desc&0xffffffu);
++    uint expert=w[p.ids+offset];
++    uint blocks=p.cols/K_CHUNK;
++    uint row0=gl_WorkGroupID.x*ROWS_PER_WG;
++
++    if(tid<JOBS_PER_WG) jobs[tid]=w[offset+min(tid,n-1)];
++    barrier();
++
++    uint lane=tid;
++    uint lane_group=tid/8;       // 0..15 -> four rows
++    uint job_group=tid%8;        // 0..7 -> eight jobs
++    uint r0=lane_group*ROWS_PER_LANE;
++    uint t0=job_group*JOBS_PER_LANE;
++
++    uint rows[ROWS_PER_LANE];
++    uint pos[JOBS_PER_LANE];
++    [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++) rows[r]=r0+r;
++    [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++) pos[j]=t0+j;
++
++    float gate_acc[ROWS_PER_LANE][JOBS_PER_LANE];
++    float up_acc[ROWS_PER_LANE][JOBS_PER_LANE];
++    [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++)
++        [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++) { gate_acc[r][j]=0.0; up_acc[r][j]=0.0; }
++
++    for(uint kb=0;kb<blocks;kb++) {
++        stage_kblock(expert,kb,blocks);
++        barrier();
++
++        int ia[ROWS_PER_LANE][JOBS_PER_LANE];
++        [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++)
++            [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++) ia[r][j]=0;
++
++        [[unroll]] for(uint k8=0;k8<8;k8++) {
++            uint wq[ROWS_PER_LANE];
++            uint aq[JOBS_PER_LANE];
++            [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++) wq[r]=codes[0][rows[r]][k8];
++            [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++) aq[j]=acts[pos[j]][k8];
++            [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++)
++                [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++)
++                    ia[r][j]+=dotPacked4x8EXT(int(wq[r]),int(aq[j]));
++        }
++        [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++)
++            [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++)
++                gate_acc[r][j]+=float(ia[r][j])*wscale[0][rows[r]]*ascale[pos[j]];
++
++        [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++)
++            [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++) ia[r][j]=0;
++        [[unroll]] for(uint k8=0;k8<8;k8++) {
++            uint wq[ROWS_PER_LANE];
++            uint aq[JOBS_PER_LANE];
++            [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++) wq[r]=codes[1][rows[r]][k8];
++            [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++) aq[j]=acts[pos[j]][k8];
++            [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++)
++                [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++)
++                    ia[r][j]+=dotPacked4x8EXT(int(wq[r]),int(aq[j]));
++        }
++        [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++)
++            [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++)
++                up_acc[r][j]+=float(ia[r][j])*wscale[1][rows[r]]*ascale[pos[j]];
++
++        barrier();
++    }
++
++    if(second_format==0) {
++        [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++) {
++            uint row=row0+rows[r];
++            [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++) {
++                uint pos_i=t0+j;
++                if(pos_i<n) w[p.outvec+jobs[pos_i]*p.rows+row]=floatBitsToUint(gate_acc[r][j]);
++            }
++        }
++        return;
++    }
++
++    [[unroll]] for(uint r=0;r<ROWS_PER_LANE;r++)
++        [[unroll]] for(uint j=0;j<JOBS_PER_LANE;j++) {
++            uint pos_i=t0+j;
++            if(pos_i<n) hvals[rows[r]][pos_i]=(gate_acc[r][j]/(1.0+exp(-gate_acc[r][j])))*up_acc[r][j];
++        }
++    barrier();
++
++    // One task per (job position, 32-row block); every lane reads the shared
++    // tile, lanes 0..7 pack four codes per word, lane 0 writes scale/sum.
++    for(uint task=tid; task<JOBS_PER_WG*2; task+=128) {
++        uint job_pos=task%JOBS_PER_WG;
++        uint block=task/JOBS_PER_WG;
++        uint row_base=block*32;
++        if(job_pos>=n) { barrier(); continue; }
++        float m=0.0;
++        float s=0.0;
++        [[unroll]] for(uint r=0;r<32;r++) {
++            float v=hvals[row_base+r][job_pos];
++            m=max(m,abs(v));
++            s+=v;
++        }
++        float scale=m/127.0;
++        uint q=p.residual+((jobs[job_pos]*p.rows+row_base)/32)*10;
++        if(lane<8) {
++            // Production order: word w holds rows 2w, 2w+16, 2w+1, 2w+17.
++            uint idx[4];
++            idx[0]=2*lane; idx[1]=2*lane+16; idx[2]=2*lane+1; idx[3]=2*lane+17;
++            uint v=0;
++            [[unroll]] for(uint i=0;i<4;i++) {
++                float val=hvals[row_base+idx[i]][job_pos];
++                int code=scale==0.0 ? 0 : int(roundEven(val/scale));
++                v |= (uint(code)&255u)<<(8*i);
++            }
++            w[q+1+lane]=v;
++        }
++        if(lane==0) {
++            w[q]=floatBitsToUint(scale);
++            uint sum=0;
++            [[unroll]] for(uint r=0;r<32;r++) {
++                float val=hvals[row_base+r][job_pos];
++                sum+=scale==0.0 ? 0 : int(roundEven(val/scale));
++            }
++            w[q+9]=sum;
++        }
++        barrier();
++    }
++}
+diff --git a/test/prefill_int8_test.rb b/test/prefill_int8_test.rb
+new file mode 100644
+index 0000000..5d648dd
+--- /dev/null
++++ b/test/prefill_int8_test.rb
+@@ -0,0 +1,55 @@
++require 'minitest/autorun'
++require_relative '../lib/citron/prefill_policy'
++
++class PrefillInt8Test < Minitest::Test
++  def setup
++    @env = { 'CITRON_RDNA4_PREFILL_MATH' => 'int8', 'CITRON_RDNA4_PREFILL_INT8_VALIDATED' => '1' }
++  end
++
++  def test_default_is_fp16
++    assert_equal 'fp16', Citron::PrefillPolicy.prefill_math({})
++    assert_nil Citron::PrefillPolicy.int8_routed_shader(50, 53, {})
++  end
++
++  def test_disabled_without_validation_ack
++    env = { 'CITRON_RDNA4_PREFILL_MATH' => 'int8' }
++    assert_nil Citron::PrefillPolicy.int8_routed_shader(50, 53, env)
++  end
++
++  def test_int8_iq3_xxs_gate_and_up
++    assert_equal 'qwen4_routed_int8',
++      Citron::PrefillPolicy.int8_routed_shader(32+18, 32+18, @env)
++  end
++
++  def test_int8_iq3s
++    assert_equal 'qwen4_routed_int8',
++      Citron::PrefillPolicy.int8_routed_shader(32+21, 32+21, @env)
++  end
++
++  def test_int8_fp32_output_single_matrix
++    assert_equal 'qwen4_routed_int8',
++      Citron::PrefillPolicy.int8_routed_shader(32+18, 0, @env)
++  end
++
++  def test_int8_rejects_unsupported_gate_format
++    assert_nil Citron::PrefillPolicy.int8_routed_shader(32+12, 32+18, @env) # Q4_K
++  end
++
++  def test_int8_rejects_unsupported_up_format
++    assert_nil Citron::PrefillPolicy.int8_routed_shader(32+18, 32+13, @env) # Q5_K
++  end
++
++  def test_auto_conservatively_uses_fp16
++    assert_nil Citron::PrefillPolicy.int8_routed_shader(50, 53, { 'CITRON_RDNA4_PREFILL_MATH' => 'auto' })
++  end
++
++  def test_invalid_math_env_raises
++    assert_raises(ArgumentError) do
++      Citron::PrefillPolicy.prefill_math({ 'CITRON_RDNA4_PREFILL_MATH' => 'fp8' })
++    end
++  end
++
++  def test_fp16_math_ignores_formats
++    assert_nil Citron::PrefillPolicy.int8_routed_shader(50, 53, { 'CITRON_RDNA4_PREFILL_MATH' => 'fp16' })
++  end
++end

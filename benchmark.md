@@ -82,6 +82,33 @@ R3 matrix at 8d9471b (reused for the frozen release after production-source cont
 
 Selected observations, not matched speedups: Citron-RDNA4 prefill is the 22K EX05 probe and decode is the 4K-output synthetic probe; Strata is separately reported single-slot INT8 KV prefill and patched Q4_0 KV + MTP decode; upstream is RX 7900 XTX adaptive DFlash2 (English / Python). Model packing, PLE, KV quantization, sampling, prompt and output lengths differ. Strata leads observed prefill; no universal decode or cross-GPU speedup claim. See [comparison protocol](docs/VALIDATION.md#benchmark-comparison-methodology) and [pinned upstream benchmark](https://github.com/kazuho/citron/blob/1dae5ce55c21ef3165d47774005605222fc0f6f6/benchmark.md).
 
+## 7. P8K INT8 prefill — experimental, not enabled
+
+Measured on RX 9070 (gfx1201, RADV) with the validated Qwen4-35B-A3B
+GSQ-RCO IQ3_XXS model, 32K/4096 ordinary profile, greedy, seed 42, limit 16,
+one repeat per cell (warmups 0). These are screening measurements, not a
+release gate, and the INT8 path is disabled by default.
+
+Historical screening cells (superseded by the current state below):
+
+| Path | Prefill tok/s | Decode tok/s | Note |
+|---|---|---|---|
+| FP16 WMMA (default) | 3818 / 3852 / 3854 | 120–160 | matched baseline cells |
+| INT8 DP4A (opt-in, disabled) | 2902 / 3162 / 3181 | 105–160 | 17–24% slower; divergent output |
+
+Current status (2026-12-19): the native INT8 cooperative-matrix routed kernel
+(`shaders/qwen4_routed_int8_coop.comp`, per-subgroup scratch/matrix scheduling)
+is built and integrated, and validated bit-exact on the diagnostic harness
+(9/9 on RX 9070), but the production server path for the available GSQ-RCO/Swift
+models is NOT exercised as INT8: their routed FFN gate/up are mostly IQ2_XXS/
+IQ2_S/IQ2_XS/IQ1_M (only blk.7 is IQ3_S), while the coop/DP4A kernels support
+only IQ3_XXS/IQ3_S gate/up, so the policy correctly declines and falls back to
+the routed WMMA — now with an explicit warning (FIX10) and a device-capability
+gate (FIX09). The 8,000 tok/s target was not met and no INT8 production
+benchmark or equivalence claim is made. See [STATE.md](STATE.md) P8K and
+[docs/evidence/p8k-coop-review-459a5d5.md](docs/evidence/p8k-coop-review-459a5d5.md)
+for the full record, the mixed-precision finding and the remaining acceptance.
+
 ## Reproduce and inspect evidence
 
 - [Tested model setup](docs/GUIDE.md#tested-model-setup) · [Physical validation and reproduction](docs/VALIDATION.md#physical-validation-and-reproduction) · [Experimental launcher](docs/EXPERIMENTS.md#recommended-dflash2--pf08-candidate-parameters).

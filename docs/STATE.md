@@ -89,8 +89,191 @@ fixtures, hardware or driver change.
 
 Final R4 evidence: frozen candidate standalone shutdown/restart and 64K-configured 30-minute soak passed; exact post-exit memory baselines restored and no sampled VRAM/GTT growth. This is not certification of untested modes or real driver OOM/device loss.
 
+## P8K INT8 prefill — implementation and validation record (2026-12-19)
+
+Scope: native Vulkan INT8 routed expert FFN for the validated Qwen4-35B-A3B
+GSQ-RCO IQ3_XXS model on RX 9070 (gfx1201), target 8,000 cold prefill tok/s at
+8K–16K. FP8, INT4, mandatory requantization and DFlash2/decode changes are out
+of scope. FP16 remains the default and is unchanged.
+
+**Delivered in this patch**
+
+- `shaders/qwen4_routed_int8.comp` — routed gate/up FFN with signed INT8 codes,
+  `dotPacked4x8EXT` (V_DOT4) INT32 partials, per-32 weight/activation scale
+  products applied in FP32, IQ3_XXS/IQ3_S only, Q8 packed and FP32 outputs,
+  64 rows x 64 jobs per workgroup, uniform barriers, inactive-job guards.
+- Build/workspace registration (`ext/citron/shaders.mk`), policy
+  (`CITRON_RDNA4_PREFILL_MATH=int8|auto|fp16`, default fp16), and a segmented
+  routed-path selection in `lib/citron/qwen4.rb`.
+- Portable tests `test/prefill_int8_test.rb` (selection, format gating, explicit
+  validation acknowledgement) and the existing suites remain green.
+
+**Toolchain finding (REVISED 2026-12-19 — the compiler blocker was refuted)**
+
+The claim that pinned glslang 16.1/16.2 cannot express INT8 x INT8 with an INT32
+cooperative-matrix accumulator is REFUTED (see docs/evidence/p8k-int8-toolchain-verification.md).
+The repo's own production shader shaders/qwen4_iq4_matrix_prompt.comp (int8 coop-mat,
+int32 accumulator, element access) compiles with pinned glslc and passes spirv-val;
+its SPIR-V emits CooperativeMatrixKHR + coopmat<int8_t>/coopmat<int> +
+OpCooperativeMatrixMulAddKHR. The GLSL spec defines int8/int32 coopMatLoad/coopMatStore
+overloads and glslang PR #4022 coopMatMulAdd checks accept the valid production pattern.
+The only glslang gap (coopMatLoad directly into an int accumulator) is non-blocking —
+production initializes accumulators with (0) and never loads into one. There is NO
+compiler/toolchain blocker for native INT8 WMMA; the DP4A path was a workaround for a
+false premise.
+
+GPU execution status: the correctness harness
+(diagnostics/p8k-int8-wmma-correctness.{c,sh,comp}; shaders compile + spirv-val PASS)
+could NOT run — creating a compute pipeline crashes RADV in fresh processes even for a
+minimal trivial non-coop-mat shader (no coop-mat, empty layout, no queues, all queue
+families, direct and proc-addr symbols). This is an environment/loader issue (missing
+vkGetPhysicalDeviceQueueProperties; the capability probe without pipelines works;
+citran previously ran compute), NOT int8-specific and NOT the toolchain. Int8 GPU
+correctness is therefore NOT verified and NOT shown broken. See
+docs/evidence/p8k-int8-wmma-gpu-validation.md.
+
+**PR #23 progress (2026-12-19, continued)**
+- Step 2 (production -O): PASS with `glslc -O --target-env=vulkan1.3` (the `-O`-without-target-env
+  failure is a target-env/SPIR-V-version issue — optimizer emits SPV_KHR_vulkan_memory_model
+  needing 1.3 — NOT an int-accumulator limitation).
+- Step 5 (original defect): FALSE PREMISE / misattribution, disproven. coopMatStore, element
+  access, AND coopMatLoad-into-int-accumulator all compile+validate with --target-env=vulkan1.3.
+  The routed shader's rejection claim is false; the DP4A path was a false-premise workaround.
+- Step 1: preserved diagnostic probe in diagnostics/int8-wmma-probe/ (shader + spv + disasm +
+  variants). Step 6: core SCAFFOLD diagnostics/p8k-int8-wmma-prefill.comp (static-compiles+
+  validates; NOT a complete validated production kernel). Steps 7-10 (full production kernel with
+  packed IQ3/scaling/geometry/staging/optimizations, GPU correctness/performance) are
+  pending/blocked by the environment pipeline-creation crash (steps 3/4).
+
+**Measured (32K/4096, p32k/p32k-repeat fixtures, greedy, seed 42, limit 16,
+warmups 0, one repeat per cell, RX 9070 / RADV 26.2.x)**
+
+| Path | Prefill tok/s | Decode tok/s | Output vs FP16 |
+|---|---|---|---|
+| FP16 WMMA (default) | 3818 / 3852 / 3854 | 120–160 | reference |
+| INT8 DP4A (opt-in, pre-fix and post-activation-sign-fix) | 2902 / 3162 / 3181 | 105–160 | divergent |
+
+INT8 DP4A is 17–24% slower than the FP16 baseline at this configuration: DP4A
+has roughly 4x lower per-MAC throughput than FP16 WMMA and the kernel retains
+per-K-block packed-weight reconstruction. The 8,000 tok/s target was not met;
+the best measured FP16 prefill remains ~3.85K tok/s at 32K/4096.
+
+**Coverage and status**
+
+- The INT8 shader is selected only for prefill batch >= 4096 (the 32K/4096 and
+  64K/4096 profiles). The 16K/32 ordinary profile uses `qwen4_segment_prompt`
+  and is not covered; extending INT8 there is a separate kernel.
+- The DP4A build produced divergent outputs on the validated model and is
+  therefore **not enabled for production**; `int8_routed_shader` requires an
+  explicit validation acknowledgement and returns nil without it. FP16 default
+  behavior is unchanged.
+- Not validated: end-to-end 8K–16K INT8 throughput, decode/DFlash2 regression
+  under INT8, 128K/256K behavior, memory attribution. No performance or quality
+  gate is claimed for the INT8 path.
+
+**Blockers to a validated 8,000 tok/s result:** (1) a GLSL/SPIR-V toolchain that
+can express int8xint8 with int32 accumulation for native INT8 WMMA; (2) a DP4A
+kernel with a prepared INT8 weight layout (P8K-13) and reduced per-block
+reconstruction if DP4A is retained; (3) INT8 coverage of the batch-32
+segmented FFN used by 8K–16K profiles; (4) resolution of the observed output
+divergence before any production selection.
+
 ## Evidence and work tracking
 
 - [Full release ledger at the final PR #13 source tree](https://github.com/tmasabari/citron-rdna4/blob/83dea1ba76c84471843b6fde40f2bdd94b96dd19/docs/release/STATUS.md): exact fixtures, hashes, timings, source distinctions, unsuccessful runs, and limitations. Preserve the record; do not copy its chronological narrative into this file.
 - [Historical evidence index](evidence/README.md) and [benchmark comparison](../benchmark.md).
-- Post-beta research remains tracked in #6 and #8 and the residual PR #11 HTTP hardening. [#21](https://github.com/tmasabari/citron-rdna4/issues/21) records the final source-only release acceptance and publication; no raw local evidence is published.
+- Post-beta research remains tracked in #6 and #8 and the residual PR #11 HTTP hardening. [#21](https://github.com/tmasabari/citron-rdna4/issues/21) records the final source-only release acceptance and publication; no raw local evidence is added.
+
+## P0 ENV01–ENV04 — Vulkan compute smoke and harness root cause (2026-12-19)
+
+- Independent descriptor-free compute smoke passes **12/12** fresh-process runs on RADV RX 9070 and lavapipe (primary + dataflow; dataflow 4096/4096 exact), validation layer on, zero validation errors. The earlier "any compute pipeline crashes RADV" claim is not reproducible with an independent test.
+- Root cause of the Citron harness crash was in the harness, not the loader/driver: missing `VkComputePipelineCreateInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT` (SIGSEGV in `libvulkan_radeon` at `vkCreateComputePipelines`), uninitialized `VkWriteDescriptorSet` `pNext`/`dstArrayElement` (invalid descriptor updates), missing `shaderInt8`/`storageBuffer8BitAccess` device features, and an epilogue reporting bug that masked mismatches. The non-standard `vkGetPhysicalDeviceQueueProperties` declaration/dlsym was also removed; production `src/compute.c` already uses `vkGetPhysicalDeviceQueueFamilyProperties`.
+- Fixed harness: **7/7 integer (`EPIL=0`) cases bit-exact**; both `EPIL=1` float-epilogue cases remain unverified due to a separate harness defect (invalid buffer handles `0x0`/`0x2a`/`0x4` for bindings 2–4).
+- FP16 Citron inference still works: 16K/32, HTTP 200, 32 tokens, graph ready, ~119 tok/s decode, no INT8 override.
+- Evidence: `docs/evidence/p0-env01-vulkan-compute-smoke.md`; raw logs under `build/env01-20261219T1205/` (ignored). No release-gate verdict changed and no production inference code changed.
+
+## P8K PR #23 — EPIL=1 harness fix and ISA/tooling status (2026-12-19)
+
+- Fixed the EPIL=1 descriptor defect: the epilogue `VkDescriptorBufferInfo`
+  objects were block-scoped and their addresses escaped into `w[2..4]` after
+  the block closed (dangling stack pointers, exposed at -O1/-O2 as invalid
+  buffer handles `0x0`/`0x2a`/`0x4`). Moved them to function scope with
+  compound-literal assignment. Also fixed a shared-scratch race across
+  workgroups by giving each workgroup a 256-int scratch slice
+  (`grid_x` push constant). Both FP32 epilogue cases now pass bit-exact at
+  -O0, -O1 and -O2; the canonical `diagnostics/p8k-int8-wmma-correctness.sh`
+  exits 0 with 9/9 and zero descriptor errors.
+- ISA capture for the int8 coop-mat shader is blocked: ROCm `clrxdisasm`/RGA
+  and `llvm-spirv` are not installed, and the constraints forbid replacing the
+  ROCm/toolchain stack. Functional evidence remains: 9/9 bit-exact, the device
+  advertises int8 16x16x16→int32 cooperative matrices, and the SPIR-V contains
+  `OpCooperativeMatrixMulAddKHR` with `coopmat<int8_t>`/`coopmat<int>`.
+- Production routed kernel: the DP4A shader remains the opt-in int8 path. The
+  coop-mat production replacement (staged int8 tiling, per-32 scaling, fused
+  SwiGLU/Q8, dispatch integration) is not shipped unvalidated. Next slice:
+  coop-mat shader plus an equivalence harness against the DP4A shader, then
+  policy/build integration, then the 8K–16K benchmark.
+- The compiler investigation stays closed (toolchain refutation is recorded in
+  the P8K section above); no toolchain or environment change was made.
+
+## P8K PR #23 — coop-mat production shader, integration and status (2026-12-19)
+
+- Added `shaders/qwen4_routed_int8_coop.comp`: native int8 cooperative-matrix
+  routed expert FFN. Same Arena/params and Q8/SwiGLU epilogue as the DP4A
+  shader; 16x16 int8 coop-mat K16 steps (two per per-32 block), int32
+  accumulation, per-32 blockwise FP32 scaling, fused gate/up+SwiGLU, Q8
+  output, compact int8 staging, per-workgroup scratch, inactive-job guards.
+  Builds with `glslc --target-env=vulkan1.3 -O` and passes `spirv-val`.
+- ISA: `RADV_DEBUG=shaders` on the correctness harness emitted 6×
+  `v_wmma_i32_16x16x16_iu8` in the ACO output on gfx1201 (no extra toolchain).
+- Integration: `ext/citron/shaders.mk` builds `build/qwen4_routed_int8_coop.spv`;
+  `PrefillPolicy.int8_routed_shader` now selects the coop kernel by default
+  (`CITRON_RDNA4_PREFILL_INT8_BACKEND=dp4a` selects the previous DP4A kernel),
+  still gated by `CITRON_RDNA4_PREFILL_MATH=int8` and the explicit
+  `CITRON_RDNA4_PREFILL_INT8_VALIDATED=1` acknowledgement; FP16 remains default.
+- Server 32K/4096 check with `build/beta-current-fixtures/p32k.txt`: FP16,
+  coop and DP4A all produced identical 32-token greedy output at ~3670
+  prefill tok/s, and the temporary INT8 selection log was absent — the
+  segmented INT8 branch was not entered for that fixture/config. So the
+  production coop-vs-DP4A equivalence and the 8000 tok/s target are NOT
+  confirmed by this run; the measured ~3.67K tok/s is the FP16 path.
+- Remaining: a prompt/config that enters the segmented INT8 branch (or a direct
+  Arena equivalence harness coop vs DP4A vs CPU quantization reference), then
+  8K/16K cold benchmarks, functional/DFlash2/long-context/memory checks, and
+  the PR #23/VALIDATION/benchmark/P8K doc updates.
+- Policy/unit tests added (`test/prefill_int8_coop_test.rb`, 6/6 pass) covering
+  coop default, dp4a opt-in, ack gating, FP16 unaffected, invalid backend
+  raising, and unsupported format nil; math/layout suites still green
+  (101 + 17 assertions, 0 failures). `build/qwen4_routed_int8_coop.spv`
+  passes `spirv-val`.
+  - P8K server INT8 branch root cause (2026-12-19): the segmented INT8 branch IS
+  reached (dispatch trace shows `segmented=true` with matrix-format/routed-quant
+  checks true for the main gate/up dispatch), but the GSQ-RCO-IQ3_XXS and Swift
+  variants ship mixed per-layer routed expert formats — gate/up mostly
+  IQ2_XXS/IQ2_S/IQ2_XS/IQ1_M (only blk.7 is IQ3_S across gate/up/down), with
+  down IQ3_S/IQ3_XXS/IQ2_XXS/IQ2_XS/IQ2_S — while the coop/DP4A kernels support
+  only IQ3_XXS/IQ3_S gate/up (18/21). `PrefillPolicy.int8_routed_shader` correctly
+  returns nil, so the branch falls back to the routed WMMA — correct behavior, not
+  a dispatch bug. The coop kernel remains validated by
+  `diagnostics/p8k-int8-wmma-correctness` (9/9 bit-exact on RX 9070) and is
+  built/integrated; server-side coop==DP4A equivalence needs a model with
+  IQ3_XXS/IQ3_S gate/up (not present locally) or a kernel extension to IQ2_XXS
+  (out of scope; the shader supports IQ3_XXS/IQ3_S only). Test-harness fixes: the
+  nested-`env` launcher and a malformed temporary Ruby warn (SyntaxError at
+  qwen4.rb:706) that prevented the coop server from starting are corrected; the
+  reproducible harness is `diagnostics/int8_server_validate.sh` (verified: runs,
+  corrected launcher/hard checks). FP16 path intact (~3670 prefill tok/s at 32K).
+  No release-gate verdict changed.
+- P8K runtime policy FIX09/FIX10 (2026-12-19): added `PrefillPolicy.int8_capable?`
+  (device int8 coop-mat gate; the server/engine publishes
+  `CITRON_RDNA4_PREFILL_INT8_CAPABLE` from compute.c's device detection, default
+  '1' trusts that guarantee, '0' refuses the int8 kernel) and
+  `int8_unsupported_reason`; the qwen4.rb segmented branch now warns explicitly
+  when explicit INT8 is requested but unsupported (capability/ack/format/backend)
+  instead of silently falling back to the routed WMMA (FIX10). FIX01-FIX08 remain
+  fixed in the coop shader (per-subgroup scratch, correct staging offsets,
+  matrix/column ownership, single-projection guard, inactive tiles, accumulator).
+  Tests: prefill_int8_test.rb 14 runs/20 assertions, 0 failures; full suite 42
+  files, 0 failing. The GSQ-RCO/Swift IQ2_* gate/up still decline the int8 kernel
+  and now warn explicitly; int8 on those models still needs the IQ2_* gate/up
+  kernel extension or an IQ3_XXS/IQ3_S-gate/up model.
