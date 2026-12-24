@@ -170,28 +170,58 @@ module Citron
     end
 
     def variant_loader(shader)
-      return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_backbone_wmma64 qwen4_backbone_wmma_direct qwen4_routed_wmma qwen4_routed_wmma_k32 qwen4_routed_wmma_direct qwen4_routed_wmma_stream qwen4_routed_wmma_direct_stream qwen4_routed_int8 qwen4_routed_int8_coop tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
+      return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_backbone_wmma64 qwen4_backbone_wmma_direct qwen4_routed_wmma qwen4_routed_wmma_k32 qwen4_routed_wmma_direct qwen4_routed_wmma_stream qwen4_routed_wmma_direct_stream qwen4_routed_int8 qwen4_routed_int8_coop qwen4_dense_int8_coop tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
       super
     end
 
     def resolve_prompt_kernel(ctx, shader, formats)
-      return shader unless shader == 'qwen4_routed_int8_coop'
+      return shader unless shader == 'qwen4_routed_int8_coop' || shader == 'qwen4_dense_int8_coop'
       capable = Compute.respond_to?(:int8_coop_capable?) ? Compute.int8_coop_capable?(ctx) : false
       return shader if capable
       first, second = formats || [0, 0]
-      reason = PrefillPolicy.int8_unsupported_reason(first, second, ENV, device_capable: false)
-      fallback = @prefill_wmma.fetch(:routed)
-      record_int8_fallback(first, second, reason, fallback)
+      if shader == 'qwen4_dense_int8_coop'
+        reason = PrefillPolicy.dense_int8_unsupported_reason(first, ENV, device_capable: false)
+        fallback = @prefill_wmma.fetch(:dense)
+        record_int8_fallback(first, second, reason, fallback, 'dense')
+      else
+        reason = PrefillPolicy.int8_unsupported_reason(first, second, ENV, device_capable: false)
+        fallback = @prefill_wmma.fetch(:routed)
+        record_int8_fallback(first, second, reason, fallback)
+      end
       fallback
     end
 
-    def record_int8_fallback(first, second, reason, fallback)
+    def record_int8_fallback(first, second, reason, fallback, label='gate/up')
       @int8_dispatch_stats[:fallback] += 1
       @int8_dispatch_stats[:reasons][reason] += 1
-      key = [first, second, reason, fallback]
+      key = [label, first, second, reason, fallback]
       return if @int8_warned[key]
       @int8_warned[key] = true
-      warn("[int8] explicit INT8 unsupported for gate/up #{first}/#{second} (#{reason}); falling back to #{fallback}")
+      warn("[int8] explicit INT8 unsupported for #{label} #{first}/#{second} (#{reason}); falling back to #{fallback}")
+    end
+
+    # Phase 2 dense single-matrix INT8 selection (qwen4_dense_int8_coop).
+    # Returns the shader name when policy and tile geometry allow, otherwise
+    # nil; callers must record a fallback so explicit INT8 never degrades
+    # silently (FIX10).
+    def dense_int8_kernel(first, tile)
+      return nil unless tile == 128
+      shader = PrefillPolicy.dense_int8_shader(first, ENV)
+      return nil unless shader
+      @int8_dispatch_stats[:selected] += 1
+      sel_key = [:selected, shader, first, 0]
+      unless @int8_warned[sel_key] || ENV['CITRON_INT8_NO_SELECT_LOG']
+        @int8_warned[sel_key] = true
+        warn("[int8] selected=#{shader} formats=#{first}/0")
+      end
+      shader
+    end
+
+    def record_dense_int8_fallback(first, second, fallback, tile)
+      return unless PrefillPolicy.prefill_math == 'int8'
+      reason = tile == 128 ? PrefillPolicy.dense_int8_unsupported_reason(first)
+                           : 'dense INT8 requires CITRON_RDNA4_PREFILL_BACKBONE=128'
+      record_int8_fallback(first, second, reason, fallback, 'dense')
     end
 
     def decode_shader = 'decode_qwen4'
@@ -651,14 +681,26 @@ module Citron
            second.zero? && args[9]>=2048 && (args[9]%128).zero? && (args[3]%64).zero?
           tile = @prefill_backbone
           shader = @prefill_wmma.fetch(:dense)
-          @prompt_dispatches << [prompt_kernel(shader),encode_dispatch(args),args[9]/tile,@batch/tile]
+          int8_shader = dense_int8_kernel(first, tile)
+          if int8_shader
+            @prompt_dispatches << [prompt_kernel(int8_shader,[first,second]),encode_dispatch(args),args[9]/tile,@batch/tile]
+          else
+            record_dense_int8_fallback(first, second, shader, tile)
+            @prompt_dispatches << [prompt_kernel(shader),encode_dispatch(args),args[9]/tile,@batch/tile]
+          end
           return
         end
         if (@batch % 128).zero? && second.zero? && BACKBONE_MATRIX_FORMATS.include?(first) &&
            [2048, 4096].include?(args[3]) && args[9] >= 2048 && (args[9] % 128).zero?
           tile = @prefill_backbone
           shader = @prefill_wmma.fetch(:backbone)
-          @prompt_dispatches << [prompt_kernel(shader,[first,second]),encode_dispatch(args),args[9]/tile,@batch/tile]
+          int8_shader = dense_int8_kernel(first, tile)
+          if int8_shader
+            @prompt_dispatches << [prompt_kernel(int8_shader,[first,second]),encode_dispatch(args),args[9]/tile,@batch/tile]
+          else
+            record_dense_int8_fallback(first, second, shader, tile)
+            @prompt_dispatches << [prompt_kernel(shader,[first,second]),encode_dispatch(args),args[9]/tile,@batch/tile]
+          end
           return
         end
         if @batch >= 64 && first == HALF_PLANES && second.zero?

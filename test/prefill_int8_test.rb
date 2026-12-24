@@ -148,3 +148,60 @@ class PrefillInt8GsqRcoFormatsTest < Minitest::Test
     end
   end
 end
+
+class PrefillInt8DenseTest < Minitest::Test
+  def setup
+    @env = {
+      'CITRON_RDNA4_PREFILL_MATH' => 'int8',
+      'CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED' => '1',
+      'CITRON_RDNA4_PREFILL_INT8_CAPABLE' => '1'
+    }
+  end
+
+  def test_default_is_fp16_and_dense_requires_dedicated_ack
+    assert_nil Citron::PrefillPolicy.dense_int8_shader(32 + 8, {})
+    env = { 'CITRON_RDNA4_PREFILL_MATH' => 'int8' }
+    assert_nil Citron::PrefillPolicy.dense_int8_shader(32 + 8, env)
+    assert_match(/DENSE_VALIDATED/, Citron::PrefillPolicy.dense_int8_unsupported_reason(32 + 8, env))
+  end
+
+  def test_dense_supports_q8_q4_q5_iq4_xs
+    [8, 12, 13, 23].each do |fmt|
+      assert_equal 'qwen4_dense_int8_coop',
+        Citron::PrefillPolicy.dense_int8_shader(32 + fmt, @env),
+        "expected dense INT8 for format #{fmt}"
+      assert_nil Citron::PrefillPolicy.dense_int8_unsupported_reason(32 + fmt, @env)
+    end
+  end
+
+  def test_dense_rejects_q6_and_routed_compact_formats
+    [14, 16, 17, 18, 21, 22].each do |fmt| # Q6_K + routed compact formats
+      assert_nil Citron::PrefillPolicy.dense_int8_shader(32 + fmt, @env)
+      assert_match(/DENSE_INT8_FORMATS/, Citron::PrefillPolicy.dense_int8_unsupported_reason(32 + fmt, @env))
+    end
+  end
+
+  def test_dense_rejects_non_coop_backend
+    env = @env.merge('CITRON_RDNA4_PREFILL_INT8_BACKEND' => 'dp4a')
+    assert_nil Citron::PrefillPolicy.dense_int8_shader(32 + 8, env)
+    assert_match(/BACKEND=coop/, Citron::PrefillPolicy.dense_int8_unsupported_reason(32 + 8, env))
+  end
+
+  def test_dense_device_capable_false_overrides_ack
+    assert_nil Citron::PrefillPolicy.dense_int8_shader(32 + 8, @env, device_capable: false)
+    reason = Citron::PrefillPolicy.dense_int8_unsupported_reason(32 + 8, @env, device_capable: false)
+    assert_match(/native int8 cooperative-matrix/, reason)
+  end
+
+  def test_dense_auto_stays_fp16
+    env = @env.merge('CITRON_RDNA4_PREFILL_MATH' => 'auto')
+    assert_nil Citron::PrefillPolicy.dense_int8_shader(32 + 8, env)
+  end
+
+  def test_dense_preserves_compact_routed_selection
+    # Routed compact formats keep using qwen4_routed_int8_coop, never dense.
+    routed_env = @env.merge('CITRON_RDNA4_PREFILL_INT8_VALIDATED' => '1')
+    assert_equal 'qwen4_routed_int8_coop',
+      Citron::PrefillPolicy.int8_routed_shader(32 + 18, 32 + 18, routed_env)
+  end
+end
