@@ -38,6 +38,26 @@ INT8 coop-mat to `shaders/qwen4_dense_wmma.comp` plus `qwen4_delta_wave` /
 DFlash2 under INT8, and full memory-attribution certification. These are
 production-candidate blockers, not beta R0–R6 gate changes.
 
+### Phase 2 dense INT8 prefill (2026-12-24 — static only; physical validation pending)
+
+`shaders/qwen4_dense_int8_coop.comp` extends native INT8 coop-mat to the dense
+Q8_0 and Q4_K/Q5_K/IQ4_XS single-matrix prefill slots — the first slice of the
+8,000 tok/s blocker above. It is **not** a release gate and changes no default:
+
+- Enable only with `CITRON_RDNA4_PREFILL_MATH=int8`,
+  `CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED=1`, native int8 coop capability
+  (`CITRON_RDNA4_PREFILL_INT8_CAPABLE=1` / `Compute.int8_coop_capable?`) and
+  `CITRON_RDNA4_PREFILL_BACKBONE=128`. Q6_K and the five compact routed
+  formats keep their FP16/routed-INT8 paths.
+- Static reproduction (no GPU): `bash diagnostics/scripts/step2_phase2_prefill.sh .`
+  (glslc compile + spirv-val + policy unit tests + hygiene grep).
+- Physical acceptance before any claim: matched `diagnostics/p8k-rx9070-validate.sh`
+  runs on `GSQ-RCO-IQ3_XXS` with `greedy_exact_match: true`, `max_q8_diff=0`
+  against the CPU reference, warmed `max_tokens: 128` decode regression ≤2%,
+  DFlash2 (`--dflash2-width 8 --dflash2-confidence 0.35 --no-dflash2-adaptive`),
+  128K health, and the 512 MiB VRAM guard + same-process OOM recovery. Until
+  then FP16 remains the production default and dense INT8 remains experimental.
+
 ## R2 correctness and priority
 
 Prioritize user impact over numerical equivalence. This policy applies to the ordinary beta only.

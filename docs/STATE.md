@@ -191,6 +191,33 @@ the best measured FP16 prefill remains ~3.85K tok/s at 32K/4096.
   after cold prefill showed 20–33% thermal/PLE variance in both directions despite unchanged
   `decode_qwen4`), DFlash2, and full memory-attribution gates pass.
 
+## P8K Step 2 — Phase 2 dense INT8 prefill (2026-12-24, static only)
+
+- Added `shaders/qwen4_dense_int8_coop.comp`: dense single-matrix int8
+  coop-mat prefill (16x16 int8→int32, K64 LDS-staged iterations, register
+  epilogue using the compact_dot.glsl per-block scale forms) for the dense
+  Q8_0 and Q4_K/Q5_K/IQ4_XS backbone slots — the first slice of the
+  documented 8,000 tok/s blocker (native INT8 coop-mat for the dense path;
+  `qwen4_delta_wave` and `qwen4_sparse_gated` remain open).
+- Selection gated by `CITRON_RDNA4_PREFILL_MATH=int8` plus dedicated
+  `CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED=1` acknowledgement
+  (`PrefillPolicy.dense_int8_shader`/`dense_int8_unsupported_reason`),
+  independent of the routed acknowledgement; `CITRON_RDNA4_PREFILL_INT8_CAPABLE`
+  and runtime `Compute.int8_coop_capable?` gates apply unchanged. Q6_K keeps
+  the FP16 backbone (per-half scales); compact routed formats stay on
+  `qwen4_routed_int8_coop`; dense INT8 requires
+  `CITRON_RDNA4_PREFILL_BACKBONE=128` (SMALL_TILE=64 variant deferred).
+- FIX10 preserved: unsupported dense formats/tile geometry record a `dense`
+  fallback warning and run the FP16 `qwen4_dense_wmma`/`qwen4_backbone_wmma`
+  kernel; explicit INT8 never degrades silently.
+- Static status (this machine): glslc compile + spirv-val clean, workspace +
+  fragment variants registered in `ext/citron/shaders.mk`, 28 policy tests
+  pass (`test/prefill_int8_test.rb`, 7 new dense tests), hygiene guard clean.
+  **No GPU execution.** Physical RX 9070 acceptance (greedy_exact_match,
+  max_q8_diff=0, decode ≤2%, DFlash2, 128K health, 512 MiB VRAM guard) is
+  required before any performance or correctness claim; FP16 remains the
+  production default and no beta gate is closed by this change.
+
 ## Evidence and work tracking
 
 - [Full release ledger at the final PR #13 source tree](https://github.com/tmasabari/citron-rdna4/blob/83dea1ba76c84471843b6fde40f2bdd94b96dd19/docs/release/STATUS.md): exact fixtures, hashes, timings, source distinctions, unsuccessful runs, and limitations. Preserve the record; do not copy its chronological narrative into this file.
