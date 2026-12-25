@@ -204,4 +204,70 @@ class PrefillInt8DenseTest < Minitest::Test
     assert_equal 'qwen4_routed_int8_coop',
       Citron::PrefillPolicy.int8_routed_shader(32 + 18, 32 + 18, routed_env)
   end
+
+  def test_dense_symmetric_only_isolates_q8_and_iq4_xs_from_q4k_q5k
+    sym_env = @env.merge('CITRON_RDNA4_PREFILL_INT8_DENSE_SYMMETRIC_ONLY' => '1')
+    [8, 23].each do |fmt|
+      assert_equal 'qwen4_dense_int8_coop',
+        Citron::PrefillPolicy.dense_int8_shader(32 + fmt, sym_env)
+      assert_nil Citron::PrefillPolicy.dense_int8_unsupported_reason(32 + fmt, sym_env)
+    end
+    [12, 13].each do |fmt|
+      assert_nil Citron::PrefillPolicy.dense_int8_shader(32 + fmt, sym_env)
+      assert_match(/DENSE_INT8_SYMMETRIC_FORMATS/, Citron::PrefillPolicy.dense_int8_unsupported_reason(32 + fmt, sym_env))
+    end
+  end
+
+  def test_dense_invalid_symmetric_only_flag_raises
+    bad = @env.merge('CITRON_RDNA4_PREFILL_INT8_DENSE_SYMMETRIC_ONLY' => 'yes')
+    assert_raises(ArgumentError) { Citron::PrefillPolicy.dense_int8_shader(32 + 8, bad) }
+  end
+
+  def test_dense_format_allowlist_single_and_paired
+    q8 = @env.merge('CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS' => 'q8_0')
+    assert_equal 'qwen4_dense_int8_coop', Citron::PrefillPolicy.dense_int8_shader(32 + 8, q8)
+    assert_nil Citron::PrefillPolicy.dense_int8_shader(32 + 23, q8)
+    assert_match(/DENSE_FORMATS/, Citron::PrefillPolicy.dense_int8_unsupported_reason(32 + 23, q8))
+
+    iq = @env.merge('CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS' => 'iq4_xs')
+    assert_equal 'qwen4_dense_int8_coop', Citron::PrefillPolicy.dense_int8_shader(32 + 23, iq)
+    assert_nil Citron::PrefillPolicy.dense_int8_shader(32 + 8, iq)
+
+    pair = @env.merge('CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS' => 'q4_k,q5_k')
+    [12, 13].each do |fmt|
+      assert_equal 'qwen4_dense_int8_coop', Citron::PrefillPolicy.dense_int8_shader(32 + fmt, pair)
+    end
+    [8, 23].each do |fmt|
+      assert_nil Citron::PrefillPolicy.dense_int8_shader(32 + fmt, pair)
+      assert_match(/DENSE_FORMATS/, Citron::PrefillPolicy.dense_int8_unsupported_reason(32 + fmt, pair))
+    end
+
+    override = @env.merge(
+      'CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS' => 'q8_0',
+      'CITRON_RDNA4_PREFILL_INT8_DENSE_SYMMETRIC_ONLY' => '1'
+    )
+    assert_equal 'qwen4_dense_int8_coop', Citron::PrefillPolicy.dense_int8_shader(32 + 8, override)
+    assert_nil Citron::PrefillPolicy.dense_int8_shader(32 + 23, override)
+  end
+
+  def test_dense_format_allowlist_all_and_symmetric
+    all = @env.merge('CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS' => 'all')
+    [8, 12, 13, 23].each do |fmt|
+      assert_equal 'qwen4_dense_int8_coop', Citron::PrefillPolicy.dense_int8_shader(32 + fmt, all)
+    end
+
+    sym = @env.merge('CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS' => 'symmetric')
+    [8, 23].each do |fmt|
+      assert_equal 'qwen4_dense_int8_coop', Citron::PrefillPolicy.dense_int8_shader(32 + fmt, sym)
+    end
+    [12, 13].each do |fmt|
+      assert_nil Citron::PrefillPolicy.dense_int8_shader(32 + fmt, sym)
+      assert_match(/DENSE_FORMATS/, Citron::PrefillPolicy.dense_int8_unsupported_reason(32 + fmt, sym))
+    end
+  end
+
+  def test_dense_invalid_format_allowlist_raises
+    bad = @env.merge('CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS' => 'q6_k')
+    assert_raises(ArgumentError) { Citron::PrefillPolicy.dense_int8_shader(32 + 8, bad) }
+  end
 end

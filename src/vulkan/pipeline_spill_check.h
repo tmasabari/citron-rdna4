@@ -15,7 +15,8 @@ typedef struct {
 /* Queries VK_KHR_pipeline_executable_properties (RADV/ACO stats).
  * Note: Pipeline must be created with VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR.
  * Returns:
- *   0  -> zero VGPR/SGPR spills and zero scratch bytes (or extension unsupported)
+ *   0  -> zero VGPR/SGPR spills and zero scratch bytes. If the extension is
+ *         unsupported, supported=0 and the audit treats this as a failure.
  *   1  -> VGPR/SGPR spill or nonzero scratch detected
  *  <0  -> API / allocation error
  */

@@ -1,4 +1,5 @@
 #include "pipeline_spill_check.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -10,8 +11,11 @@ static uint64_t stat_as_u64(const VkPipelineExecutableStatisticKHR *st) {
       return (st->value.i64 > 0) ? (uint64_t)st->value.i64 : 0u;
     case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
       return st->value.b32 ? 1u : 0u;
-    case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
-      return (st->value.f64 > 0.0) ? (uint64_t)st->value.f64 : 0u;
+    case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR: {
+      double v = st->value.f64;
+      if (!isfinite(v) || v <= 0.0 || v >= 18446744073709551616.0) return 0u;
+      return (uint64_t)v;
+    }
     default:
       return 0u;
   }

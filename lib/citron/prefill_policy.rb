@@ -178,14 +178,51 @@ module Citron
     # dedicated CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED acknowledgement,
     # independent of the routed FFN acknowledgement.
     DENSE_INT8_FORMATS = [8, 12, 13, 23].freeze # G_Q8, G_Q4, G_Q5, G_IQ4XS
+    DENSE_INT8_SYMMETRIC_FORMATS = [8, 23].freeze # G_Q8, G_IQ4XS (d-only)
+    DENSE_INT8_FORMAT_CHOICES = {
+      'q8_0' => [8],
+      'iq4_xs' => [23],
+      'q4_k,q5_k' => [12, 13],
+      'symmetric' => [8, 23],
+      'all' => [8, 12, 13, 23]
+    }.freeze
+
+    def self.dense_int8_symmetric_only?(env = ENV)
+      kernel_choice('CITRON_RDNA4_PREFILL_INT8_DENSE_SYMMETRIC_ONLY', %w[0 1], '0', env) == '1'
+    end
+
+    def self.dense_int8_format_allowlist(env = ENV)
+      raw = env['CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS']
+      return nil if raw.nil? || raw.empty?
+      key = raw.strip.downcase
+      choices = DENSE_INT8_FORMAT_CHOICES.keys.join(', ')
+      unless DENSE_INT8_FORMAT_CHOICES.key?(key)
+        raise ArgumentError, "CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS must be one of #{choices}"
+      end
+      DENSE_INT8_FORMAT_CHOICES[key]
+    end
+
+    def self.dense_int8_allowlist_label(env = ENV)
+      raw = env['CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS']
+      return 'CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS' if raw && !raw.empty?
+      dense_int8_symmetric_only?(env) ? 'DENSE_INT8_SYMMETRIC_FORMATS' : 'DENSE_INT8_FORMATS'
+    end
+
+    def self.dense_int8_allowed_formats(env = ENV)
+      allow = dense_int8_format_allowlist(env)
+      return allow if allow
+      dense_int8_symmetric_only?(env) ? DENSE_INT8_SYMMETRIC_FORMATS : DENSE_INT8_FORMATS
+    end
 
     def self.dense_int8_unsupported_reason(first_format, env = ENV, device_capable: nil)
       return nil if dense_int8_shader(first_format, env, device_capable: device_capable)
       return 'device lacks native int8 cooperative-matrix support (shaderInt8 + 16x16x16 int8->int32 + wave32)' if device_capable == false
       return 'device lacks int8 cooperative-matrix support (CITRON_RDNA4_PREFILL_INT8_CAPABLE=0)' unless int8_capable?(env, device_capable: device_capable)
       return 'missing CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED=1 acknowledgement' unless env['CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED'] == '1'
+      allowed = dense_int8_allowed_formats(env)
+      label = dense_int8_allowlist_label(env)
       fmt = (first_format & 255) - 32
-      return "dense format #{first_format} (index #{fmt}) not in DENSE_INT8_FORMATS #{DENSE_INT8_FORMATS.inspect}" unless DENSE_INT8_FORMATS.include?(fmt)
+      return "dense format #{first_format} (index #{fmt}) not in #{label} #{allowed.inspect}" unless allowed.include?(fmt)
       return 'dense INT8 requires CITRON_RDNA4_PREFILL_INT8_BACKEND=coop' unless int8_backend(env) == 'coop'
       'prefill math is not int8'
     end
@@ -195,7 +232,7 @@ module Citron
       return nil unless int8_capable?(env, device_capable: device_capable)
       return nil unless env['CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED'] == '1'
       fmt = (first_format & 255) - 32
-      return nil unless DENSE_INT8_FORMATS.include?(fmt)
+      return nil unless dense_int8_allowed_formats(env).include?(fmt)
       return nil unless int8_backend(env) == 'coop'
       'qwen4_dense_int8_coop'
     end

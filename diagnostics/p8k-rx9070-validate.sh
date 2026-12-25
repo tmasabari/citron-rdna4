@@ -36,6 +36,11 @@ PORT_INT8="${PORT_INT8:-8212}"
 RUN_128K="${RUN_128K:-0}"
 RUN_256K="${RUN_256K:-0}"
 RUN_OOM="${RUN_OOM:-0}"
+RUN_DENSE_EQUIV="${RUN_DENSE_EQUIV:-0}"
+RUN_SPILL_CHECK="${RUN_SPILL_CHECK:-0}"
+RUN_DENSE_INT8="${RUN_DENSE_INT8:-0}"
+RUN_ROUTED_INT8="${RUN_ROUTED_INT8:-1}"
+DENSE_SYMMETRIC_ONLY="${DENSE_SYMMETRIC_ONLY:-0}"
 DFLASH_MODEL="${DFLASH_MODEL:-}"
 
 mkdir -p "$OUT_DIR"
@@ -72,6 +77,16 @@ echo "=== [Stage 4/5] Production routed INT8 coop-mat GPU equivalence (24/24 vs 
 gcc -std=c11 -O2 -Wall -Wextra -Werror diagnostics/p8k-routed-int8-equivalence.c -lvulkan -lm -o "$OUT_DIR/p8k-routed-int8-equivalence"
 "$OUT_DIR/p8k-routed-int8-equivalence" --self-test-cpu
 "$OUT_DIR/p8k-routed-int8-equivalence" build/qwen4_routed_int8_coop.spv | tee "$OUT_DIR/routed-equivalence.log"
+
+if [ "$RUN_DENSE_EQUIV" = "1" ]; then
+  echo "=== [Optional] Dense INT8 coop-mat GPU equivalence (Q8_0, 5/5) ==="
+  bash diagnostics/p8k-dense-int8-equivalence.sh | tee "$OUT_DIR/dense-equivalence.log"
+fi
+
+if [ "$RUN_SPILL_CHECK" = "1" ]; then
+  echo "=== [Optional] Step 4 zero-VGPR/SGPR-spill audit (RADV/ACO) ==="
+  bash diagnostics/p8k-pipeline-spill-audit.sh | tee "$OUT_DIR/spill-audit.log"
+fi
 
 if [ -z "$MODEL" ]; then
   echo "=== [Stage 5/5] Skipped (MODEL not set). Stages 1-4 PASSED. ==="
@@ -196,6 +211,8 @@ def make_cold_prompt(target_tokens, rep_idx):
     return seed_block + body + "\nSummarize the topic in one short sentence:"
 
 results = {"port": port, "cold_prefill": {}, "functional": {}, "int8_fallback_warnings": []}
+cold_texts = {}
+cold_excl = {}
 
 for target_tok in (8192, 16384):
     pp_rates = []
@@ -211,16 +228,21 @@ for target_tok in (8192, 16384):
         timings = resp.get("timings", {})
         pp = float(timings.get("prompt_per_second", 0.0))
         tg = float(timings.get("predicted_per_second", 0.0))
+        text = resp["choices"][0]["text"]
         pt = int(resp.get("usage", {}).get("prompt_tokens", 0))
         pp_rates.append(pp)
         tg_rates.append(tg)
         prompt_toks.append(pt)
+        cold_texts[str(target_tok)] = text[:4000]
+        cold_excl[str(target_tok)] = text.count("!") / max(1, len(text))
     results["cold_prefill"][str(target_tok)] = {
         "prompt_tokens": prompt_toks,
         "pp_tok_s": pp_rates,
         "pp_median": statistics.median(pp_rates),
         "tg_tok_s": tg_rates,
         "tg_median": statistics.median(tg_rates),
+        "text": cold_texts.get(str(target_tok), ""),
+        "excl_ratio": cold_excl.get(str(target_tok), 0.0),
     }
 
 # Functional checks: greedy, sampled, JSON, UTF-8, stop sequence, tool-call chat API
@@ -266,20 +288,31 @@ PY
 }
 
 echo "--- Running matched FP16 baseline ---"
-start_server "fp16" "$PORT_FP16" "$CTX" "$BATCH" CITRON_RDNA4_PREFILL_MATH=fp16
+start_server "fp16" "$PORT_FP16" "$CTX" "$BATCH" \
+  CITRON_RDNA4_PREFILL_MATH=fp16 \
+  CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED=0 \
+  CITRON_RDNA4_PREFILL_INT8_DENSE_SYMMETRIC_ONLY=0
 run_server_suite "fp16" "$PORT_FP16"
 cleanup_server
 
 echo "--- Running matched Native INT8 coop candidate ---"
+INT8_EXTRA_ENV=()
+if [ "$RUN_DENSE_INT8" = "1" ]; then
+  INT8_EXTRA_ENV+=(CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED=1)
+  INT8_EXTRA_ENV+=("CITRON_RDNA4_PREFILL_INT8_DENSE_SYMMETRIC_ONLY=${DENSE_SYMMETRIC_ONLY}")
+fi
+ROUTED_VALIDATED=1
+if [ "$RUN_ROUTED_INT8" != "1" ]; then ROUTED_VALIDATED=0; fi
 start_server "int8" "$PORT_INT8" "$CTX" "$BATCH" \
   CITRON_RDNA4_PREFILL_MATH=int8 \
-  CITRON_RDNA4_PREFILL_INT8_VALIDATED=1 \
-  CITRON_RDNA4_PREFILL_INT8_BACKEND=coop
+  CITRON_RDNA4_PREFILL_INT8_VALIDATED=$ROUTED_VALIDATED \
+  CITRON_RDNA4_PREFILL_INT8_BACKEND=coop \
+  "${INT8_EXTRA_ENV[@]}"
 run_server_suite "int8" "$PORT_INT8"
 cleanup_server
 
 python3 - "$OUT_DIR/results-fp16.json" "$OUT_DIR/results-int8.json" "$OUT_DIR/summary.json" <<'PY'
-import json, sys
+import json, os, sys
 
 fp16 = json.load(open(sys.argv[1]))
 int8 = json.load(open(sys.argv[2]))
@@ -310,10 +343,46 @@ summary["int8_selected_count"] = selected
 summary["fallbacks"] = fallbacks
 summary["native_int8_executed_without_fallback"] = (selected > 0 and not fallbacks)
 
+
+def degenerate_output(text):
+    if not text or not text.strip():
+        return True
+    if text.count("!") >= max(8, len(text) // 4):
+        return True
+    tokens = text.split()
+    if not tokens:
+        return True
+    from collections import Counter
+    common = Counter(tokens).most_common(1)[0][1]
+    return common / len(tokens) > 0.6
+
+
+for label, data in (("fp16", fp16), ("int8", int8)):
+    bad = [k for k in ("8192", "16384")
+           if degenerate_output(data.get("cold_prefill", {}).get(k, {}).get("text", ""))]
+    summary["gates"][f"{label}_output_not_degenerate"] = not bad
+    if bad:
+        summary["gates"][f"{label}_degenerate_contexts"] = bad
+
+long_contexts = ("8192", "16384")
+summary["gates"]["long_context_exact_match"] = all(
+    int8.get("cold_prefill", {}).get(k, {}).get("text")
+    == fp16.get("cold_prefill", {}).get(k, {}).get("text")
+    for k in long_contexts
+)
+if os.environ.get("RUN_DENSE_INT8") == "1" and not summary["gates"]["long_context_exact_match"]:
+    print("ERROR: dense-only INT8 8K/16K output does not match FP16", file=sys.stderr)
+dense_exact_failed = os.environ.get("RUN_DENSE_INT8") == "1" and not summary["gates"]["long_context_exact_match"]
+
+if not summary["gates"].get("int8_output_not_degenerate", False):
+    print("ERROR: INT8 candidate produced degenerate 8K/16K output", file=sys.stderr)
+
 with open(sys.argv[3], "w", encoding="utf-8") as f:
     json.dump(summary, f, indent=2)
 print("=== Consolidated Summary ===")
 print(json.dumps(summary, indent=2))
+if not summary["gates"].get("int8_output_not_degenerate", False) or dense_exact_failed:
+    sys.exit(1)
 PY
 
 if [ -n "$DFLASH_MODEL" ]; then

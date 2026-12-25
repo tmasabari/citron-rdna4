@@ -250,6 +250,38 @@ used instead (hashes match docs/GUIDE.md). Evidence: `build/beta-dense-20261225/
 - No beta gate changed; FP16 remains the production default and the dense path
   must stay unenabled until this is fixed.
 
+### Equivalence harness (v4) — 2026-12-25
+`diagnostics/p8k-dense-int8-equivalence.{c,sh}` and
+`docs/evidence/pr23-dense-blocker-triage.md` were added by
+`citron_rdna4_pr23_dense_equiv_and_docs-v4.patch`. Host: `gcc -fanalyzer` clean,
+ASan/UBSan self-test clean, hygiene clean, Ruby policy suite 28/94 pass. GPU on RX 9070:
+5/5 Q8_0 equivalence cases pass (max error 6.1e-5…1.8e-4, 64-word OOB sentinel intact)
+across single/multi-tile, K128 and the `inv`+`residual` epilogue. The Q8_0 dense
+single-matrix epilogue/multi-tile/sentinel path is therefore correct and the 512+ token
+blocker is not in it. Q4_K/Q5_K asymmetric is **not** covered by the shipped cases; a
+synthetic probe showed uniform/single-block passing but randomized per-block/per-k
+factors mismatching with the cause not isolated (packer vs shader), so it is not shipped
+as a passing test. Dense INT8 remains unenabled; no gate is closed by this harness.
+
+### v6 symmetric-only A/B — 2026-12-25 (FAIL, blocker not isolated)
+
+Applied the v6 runner/audit changes. The v6 patch as shipped in the chat had a malformed `@@ -264,16 +278,24 @@` hunk header and its dense-A/B hunk did not wire the dense acknowledgement; the runner was completed manually with `RUN_ROUTED_INT8` and a long-context exact-match gate.
+
+- Host: GCC `-fanalyzer` clean, ASan/UBSan clean, `bash -n` clean, Ruby prefill suite 52 runs/423 assertions pass.
+- GPU RX 9070: spill audit 4/4 shaders PASS (zero spills/scratch); primitive 9/9; routed coop equivalence 24/24; dense `Q8_0` equivalence 5/5.
+- Live dense-only symmetric (`Q8_0` + `IQ4_XS`, routed INT8 off), 32K/4096, 8K/16K, 3 reps: `long_context_exact_match=false`; the runner exits 1. The symmetric subset still fails at 512+ tokens, so the v6 claim that `Q4_K`/`Q5_K` is 100% of the blocker is not supported. All-dense + routed INT8 produces `!` but is confounded by routed INT8; v4 dense-only all-dense produced `!`. Dense INT8 remains unenabled and FP16 remains the production default. No beta gate closed.
+- Runner changes: `RUN_ROUTED_INT8=0` for dense-only A/B, 8K/16K output capture, degeneracy and dense exact-match gates. Spill audit is fail-closed when `VK_KHR_pipeline_executable_properties` is unavailable (self-tested).
+- Hardened `FLOAT64` statistic conversion in `src/vulkan/pipeline_spill_check.c` (non-finite/out-of-range values return 0 instead of an invalid cast); ASan/UBSan clean.
+- Corrected patch: `citron_rdna4_pr23_gpu_ready-v6.1.patch` in Downloads; applies cleanly to HEAD (the dense-equivalence hook expects the v4 harness from the prior patch) and includes the fail-closed spill audit and the runner dense-only/routed-off + exact-match gates.
+
+### v6.2 per-format bisection — 2026-12-25
+
+- Added `CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS` (`q8_0`, `iq4_xs`, `q4_k,q5_k`, `symmetric`, `all`) with Minitest coverage; Ruby suite 55 runs / 452 assertions, 0 failures.
+- Added `diagnostics/scripts/p8k-dense-bisect.sh` (dense-only, routed INT8 off, 8K/16K, exact/degeneracy matrix) and `pr23-hygiene-cleanup.sh` (dry-run by default; three stale root artifacts would be removed; privacy scan clean).
+- Bisection: q8_0 DIFF (coherent but not exact; 8K repeated phrase), iq4_xs DIFF (coherent-ish; 8K repeated phrase, 16K short gibberish; 36 selected), q4k_q5k FAIL (`!` repeated at 8K/16K; 80 selected; FP16 coherent), symmetric DIFF (88 selected). Q4_K/Q5_K is the only reproducible catastrophic `!` blocker; Q8_0/IQ4_XS/symmetric show secondary coherence/repetition differences. The v6.1 claim that Q4_K/Q5_K is 100% is not fully supported; the v6.1 symmetric-only incoherence was not reproduced by the v6.2 symmetric allowlist (DIFF).
+- Fixed a bisect classification bug: the runner exposes `int8_output_not_degenerate`/`fp16_output_not_degenerate`, and the initial script inverted those flags, marking coherent DIFF cases as FAIL. The matrix now uses the non-degeneracy flags correctly.
+- Dense INT8 remains disabled by default; FP16 remains the production default. No beta gate closed. Native runtime wiring and PR artifact cleanup remain open housekeeping.
+
 ## Evidence and work tracking
 
 - [Full release ledger at the final PR #13 source tree](https://github.com/tmasabari/citron-rdna4/blob/83dea1ba76c84471843b6fde40f2bdd94b96dd19/docs/release/STATUS.md): exact fixtures, hashes, timings, source distinctions, unsuccessful runs, and limitations. Preserve the record; do not copy its chronological narrative into this file.
