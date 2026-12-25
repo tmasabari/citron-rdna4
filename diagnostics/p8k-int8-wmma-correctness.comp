@@ -1,0 +1,60 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef B_COLMAJ
+#define B_COLMAJ 0
+#endif
+#ifndef EPIL
+#define EPIL 0
+#endif
+
+// C = A * B  (int8 x int8 -> int32), tiled 16x16 per subgroup.
+// A: int8_t[M*K] row-major.  B: int8_t[K*N] row-major (B_COLMAJ=0) or col-major (B_COLMAJ=1).
+// EPIL=0: C int32_t[M*N] row-major.  EPIL=1: C float[M*N] = (float)acc * scale[] (per element).
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer A { int8_t a[]; };
+layout(binding=1,std430) buffer B { int8_t b[]; };
+layout(push_constant) uniform Params { uint M; uint N; uint K; uint grid_x; } pc;
+
+#if EPIL
+layout(binding=2,std430) buffer Scale { float s[]; };
+layout(binding=3,std430) buffer C { float c[]; };
+layout(binding=4,std430) buffer Scratch { int sc[]; };
+#else
+layout(binding=2,std430) buffer C { int c[]; };
+#endif
+
+#define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+
+void main() {
+    uint m0 = gl_WorkGroupID.x * 16u;
+    uint n0 = gl_WorkGroupID.y * 16u;
+    MAT(int8_t,gl_MatrixUseA) x = MAT(int8_t,gl_MatrixUseA)(0);
+    MAT(int8_t,gl_MatrixUseB) u = MAT(int8_t,gl_MatrixUseB)(0);
+    MAT(int,gl_MatrixUseAccumulator) acc = MAT(int,gl_MatrixUseAccumulator)(0);
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        coopMatLoad(x, a, m0*pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+#if B_COLMAJ
+        coopMatLoad(u, b, n0*pc.K + k0, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
+#else
+        coopMatLoad(u, b, k0*pc.N + n0, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+        acc = coopMatMulAdd(x, u, acc);
+    }
+#if EPIL
+    uint sc_base = (gl_WorkGroupID.x + gl_WorkGroupID.y * pc.grid_x) * 256u;
+    coopMatStore(acc, sc, sc_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    memoryBarrier();
+    barrier();
+    for (uint e = gl_LocalInvocationID.x; e < 256u; e += 64u) {
+        uint r = e / 16u, cc = e % 16u;
+        uint gm = m0 + r, gn = n0 + cc;
+        c[(gm*pc.N) + gn] = float(sc[sc_base + e]) * s[(gm*pc.N) + gn];
+    }
+#else
+    coopMatStore(acc, c, m0*pc.N + n0, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+}

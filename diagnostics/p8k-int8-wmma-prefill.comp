@@ -1,0 +1,53 @@
+#version 460
+// Native INT8 WMMA routed-expert prefill (CORE SCAFFOLD — full production integration pending GPU validation)
+// Minimal correct int8 coop-mat prefill: one 16x16 tile per workgroup, K looped in 16s,
+// INT32 coop-mat accumulation (acc init (0)), then scale epilogue via int-acc element access
+// -> FP32 output. Uses the VALID production pattern (operand loads, acc (0), muladd, store/element).
+// PRODUCTION adds packed IQ3 decode, blockwise scales, adaptive expert geometry, compact operand
+// staging, approved optimizations, and full tiling — all pending the environment pipeline-creation
+// fix (GPU validation blocked). This file is a SCAFFOLD: static-compiles+validates, not a
+// complete validated production kernel.
+//
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 32) in;   // one subgroup == one 16x16 tile
+
+layout(set = 0, binding = 0, std430) readonly buffer A { int8_t data_a[]; };   // weights [rows*K]
+layout(set = 0, binding = 1, std430) readonly buffer B { int8_t data_b[]; };   // acts  [tokens*K]
+layout(set = 0, binding = 2, std430) buffer C { int data_c[]; };               // int32 out [rows*tokens]
+layout(set = 0, binding = 3, std430) readonly buffer S { float data_s[]; };    // per-block scales (production)
+
+layout(push_constant) uniform Params {
+    uint rows, tokens, K;
+    uint a_stride, b_stride;   // row strides (int8)
+    uint out_stride;           // row stride (int32)
+    uint k_tile;               // 16
+} p;
+
+#define MAT(T,U) coopmat<T, gl_ScopeSubgroup, 16, 16, U>
+
+void main() {
+    uint row0 = gl_WorkGroupID.x * 16;
+    uint tok0 = gl_WorkGroupID.y * 16;
+    if (row0 >= p.rows || tok0 >= p.tokens) return;
+
+    MAT(int8_t, gl_MatrixUseA) wmat;
+    MAT(int8_t, gl_MatrixUseB) actmat;
+    MAT(int, gl_MatrixUseAccumulator) accm;
+
+    accm = MAT(int, gl_MatrixUseAccumulator)(0);
+    for (uint k0 = 0; k0 < p.K; k0 += 16) {
+        coopMatLoad(wmat, data_a, (row0 * p.a_stride) + k0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(actmat, data_b, (tok0 * p.b_stride) + k0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        accm = coopMatMulAdd(wmat, actmat, accm);
+    }
+
+    // Store INT32 tile, then apply per-block scale (production: read scales from S; CORE identity).
+    // Element access on the int accumulator is valid (proven); write scaled FP32.
+    coopMatStore(accm, data_c, (row0 * p.out_stride) + tok0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    // (production epilogue: for each element, int32 -> *scale -> FP32; identity here in SCAFFOLD)
+}

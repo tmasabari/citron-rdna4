@@ -1,0 +1,130 @@
+#version 460
+// Phase 2 dense single-matrix INT8 prefill (qwen4_dense_int8_coop).
+// Selected by schedule_projection for dense (Q8_0) and backbone
+// (Q4_K/Q5_K/IQ4_XS) slots when CITRON_RDNA4_PREFILL_MATH=int8 and the
+// dedicated CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED=1 acknowledgement is
+// set (see docs/VALIDATION.md). Weight and activation codes enter
+// int8 x int8 -> int32 cooperative-matrix dots staged through LDS, following
+// qwen4_routed_int8_coop (24/24 GPU equivalence, max_q8_diff=0) and the
+// per-block scale epilogues of compact_dot.glsl:
+//   - Q8_0 / IQ4_XS: per-block d,  acc += int32_dot * (d * act_scale)
+//   - Q4_K / Q5_K:   per-block factors + activation_sum,
+//                    acc += act_scale * (factors.x * dot + factors.y * act_sum)
+// Q6_K keeps the FP16 backbone (per-half scales) and the compact routed
+// formats stay on qwen4_routed_int8_coop; both are enforced at the policy
+// layer. TILE=128 workgroups only: dense INT8 selection requires
+// CITRON_RDNA4_PREFILL_BACKBONE=128 (the SMALL_TILE=64 variant is deferred).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#ifdef SMALL_TILE
+#define TILE 64
+#define TOKEN_PANELS 2
+#else
+#define TILE 128
+#define TOKEN_PANELS 4
+#endif
+layout(local_size_x=2*TILE) in;
+layout(binding=0,std430) buffer Arena {uint w[];};
+layout(constant_id=0) const uint format=40;       // engine id 32+G_Q8 (Q8_0)
+layout(constant_id=1) const uint second_format=0; // unused; accepts pipeline entries
+layout(constant_id=2) const uint mask_private=0;  // workspace mask (unused)
+layout(constant_id=3) const uint mask_shared=0;   // workspace mask (unused)
+layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows;} p;
+
+#include "tile_dot.glsl"
+#include "qwen4_fragments.glsl"
+
+#define MAT_I8(U) coopmat<int8_t,gl_ScopeSubgroup,16,16,U>
+#define MAT_I32   coopmat<int,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+
+// 16 uints (64 int8 codes) per row; stride 20 uints (80 bytes) is 16-byte
+// aligned and avoids 32-bank LDS conflicts (same as qwen4_routed_int8_coop).
+const uint LDS_STRIDE=20;
+shared uint a_tile[TILE*LDS_STRIDE];
+shared uint w_tile[TILE*LDS_STRIDE];
+shared float ascale[2*TILE];
+shared uint act_sum[2*TILE];
+shared vec2 wfac[2*TILE];
+
+void main() {
+    uint tid=gl_LocalInvocationIndex,lane=gl_SubgroupInvocationID,wave=gl_SubgroupID;
+    uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uint row=(linear/gl_NumWorkGroups.y)*TILE,token=(linear%gl_NumWorkGroups.y)*TILE;
+    uint blocks=p.cols/32;
+    uint fmt=(format&255)-32;
+    bool asymmetric=fmt==G_Q4 || fmt==G_Q5;
+
+    float acc[TOKEN_PANELS*2][8];
+    [[unroll]] for(uint t=0;t<TOKEN_PANELS*2;t++) [[unroll]] for(uint e=0;e<8;e++) acc[t][e]=0.0;
+
+    // dispatch guarantees cols%64==0, so blocks is even and both K16 halves
+    // of every K64 iteration are fully populated (no kb<blocks guard needed).
+    for(uint k=0;k<blocks;k+=2) {
+        uint r=tid/2,kb=k+tid%2;
+        uint wr=row+r;
+        QuantBlock quant;
+        load_quant_block(p.a,fmt,wr*blocks+kb,quant);
+        uint at=r*LDS_STRIDE+(tid%2)*8;
+        [[unroll]] for(uint k8=0;k8<8;k8++) w_tile[at+k8]=quant.codes[k8];
+        wfac[(tid%2)*TILE+r]=asymmetric ? quant.factors : vec2(quant.d,0.0);
+        uint q=p.qx+((token+r)*blocks+kb)*10;
+        ascale[(tid%2)*TILE+r]=uintBitsToFloat(w[q]);
+        act_sum[(tid%2)*TILE+r]=w[q+9];
+        [[unroll]] for(uint k8=0;k8<8;k8++) a_tile[at+k8]=w[q+1+k8];
+        barrier();
+
+        [[unroll]] for(uint hb=0;hb<2;hb++) {
+            uint k_off=hb*8;
+            MAT_I8(gl_MatrixUseB) b0[2],b1[2];
+            vec2 wg[2];
+            [[unroll]] for(uint j=0;j<2;j++) {
+                uint w_off=((wave/2)*32+j*16)*LDS_STRIDE+k_off;
+                coopMatLoad(b0[j],w_tile,w_off,LDS_STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(b1[j],w_tile,w_off+4,LDS_STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+                wg[j]=wfac[hb*TILE+(wave/2)*32+j*16+(lane%16)];
+            }
+            [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) {
+                uint a_off=((wave%2)*(TOKEN_PANELS*16)+i*16)*LDS_STRIDE+k_off;
+                MAT_I8(gl_MatrixUseA) x0,x1;
+                coopMatLoad(x0,a_tile,a_off,LDS_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(x1,a_tile,a_off+4,LDS_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+                float as_e[8],ax_e[8];
+                [[unroll]] for(uint e=0;e<8;e++) {
+                    uint t=(wave%2)*(TOKEN_PANELS*16)+i*16+fragment_row(lane,e);
+                    as_e[e]=ascale[hb*TILE+t];
+                    ax_e[e]=float(int(act_sum[hb*TILE+t]));
+                }
+                [[unroll]] for(uint j=0;j<2;j++) {
+                    MAT_I32 c=MAT_I32(0);
+                    c=coopMatMulAdd(x0,b0[j],c);
+                    c=coopMatMulAdd(x1,b1[j],c);
+                    [[unroll]] for(uint e=0;e<8;e++) {
+                        float tot=float(c[e]);
+                        acc[i*2+j][e]+=asymmetric ? as_e[e]*(wg[j].x*tot+wg[j].y*ax_e[e])
+                                                  : tot*(wg[j].x*as_e[e]);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) [[unroll]] for(uint j=0;j<2;j++) [[unroll]] for(uint e=0;e<8;e++) {
+        uint t=token+(wave%2)*(TOKEN_PANELS*16)+i*16+fragment_row(lane,e);
+        uint r=row+(wave/2)*32+j*16+lane%16;
+        uint at=t*p.rows+r;
+        float v=acc[i*2+j][e];
+        if(p.inv!=0) v*=uintBitsToFloat(w[p.inv+t]);
+        if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+at]);
+        w[p.outvec+at]=floatBitsToUint(v);
+    }
+}

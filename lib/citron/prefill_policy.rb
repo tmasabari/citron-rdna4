@@ -99,6 +99,144 @@ module Citron
        routed:"qwen4_routed_wmma#{routed_suffix}"}.freeze
     end
 
+    # Native INT8 routed FFN (P8K). Explicit opt-in only. The int8xint8 ->
+    # int32 cooperative-matrix path is validated in
+    # diagnostics/p8k-int8-wmma-correctness (9/9 bit-exact on RX 9070) and the
+    # production coop-mat shader is built/integrated (qwen4_routed_int8_coop);
+    # CITRON_RDNA4_PREFILL_INT8_BACKEND=dp4a selects the previous DP4A kernel.
+    # 'auto' stays on FP16 until the production INT8 acceptance gates pass.
+    INT8_ROUTED_FORMATS = [18, 21].freeze # G_IQ3XXS, G_IQ3S (DP4A)
+    # Native INT8 coop-mat supports all compact GSQ-RCO/Swift IQ2/IQ3 formats:
+    # G_IQ2XXS(16), G_IQ2XS(17), G_IQ3XXS(18), G_IQ3S(21), G_IQ2S(22).
+    INT8_COOP_ROUTED_FORMATS = [16, 17, 18, 21, 22].freeze
+
+    def self.prefill_math(env = ENV)
+      value = env.fetch('CITRON_RDNA4_PREFILL_MATH','fp16').to_s
+      unless %w[fp16 int8 auto].include?(value)
+        raise ArgumentError, 'CITRON_RDNA4_PREFILL_MATH must be fp16, int8 or auto'
+      end
+      value
+    end
+
+    def self.int8_backend(env = ENV)
+      kernel_choice('CITRON_RDNA4_PREFILL_INT8_BACKEND', %w[coop dp4a], 'coop', env)
+    end
+
+    def self.int8_supported_formats(backend = 'coop')
+      backend == 'coop' ? INT8_COOP_ROUTED_FORMATS : INT8_ROUTED_FORMATS
+    end
+
+    def self.int8_routed_shader(first_format, second_format, env = ENV, device_capable: nil)
+      # Disabled by default; 'auto' remains conservative on FP16 until
+      # production INT8 acceptance gates pass. Explicit 'int8' validates
+      # backend/capability settings eagerly and requires both hardware
+      # capability and an explicit validation acknowledgement.
+      return nil unless prefill_math(env) == 'int8'
+      backend = int8_backend(env)
+      capable = int8_capable?(env, device_capable: device_capable)
+      return nil unless env['CITRON_RDNA4_PREFILL_INT8_VALIDATED'] == '1'
+      return nil unless capable
+      allowed = int8_supported_formats(backend)
+      fmt=(first_format & 255)-32
+      return nil unless allowed.include?(fmt)
+      return nil if second_format!=0 && !allowed.include?((second_format & 255)-32)
+      backend=='coop' ? 'qwen4_routed_int8_coop' : 'qwen4_routed_int8'
+    end
+
+    # FIX09: hardware capability enforcement. src/compute.c queries actual
+    # Vulkan device features (VK_KHR_cooperative_matrix, shaderInt8,
+    # 16x16x16 signed int8->int32 tuple on compute, and wave32) and exposes
+    # Compute.int8_coop_capable?(ctx). A manual env override cannot enable
+    # native INT8 when device_capable is false.
+    def self.int8_capable?(env = ENV, device_capable: nil)
+      flag = kernel_choice('CITRON_RDNA4_PREFILL_INT8_CAPABLE', %w[0 1], '1', env)
+      return false if device_capable == false
+      flag == '1'
+    end
+
+    # FIX10: return why an explicit INT8 request cannot use the int8 kernel, or
+    # nil when it can. Callers record and warn on fallback (never silent).
+    def self.int8_unsupported_reason(first_format, second_format, env = ENV, device_capable: nil)
+      return nil if int8_routed_shader(first_format, second_format, env, device_capable: device_capable)
+      backend = int8_backend(env)
+      allowed = int8_supported_formats(backend)
+      label = backend == 'coop' ? 'INT8_COOP_ROUTED_FORMATS' : 'INT8_ROUTED_FORMATS'
+      return 'device lacks native int8 cooperative-matrix support (shaderInt8 + 16x16x16 int8->int32 + wave32)' if device_capable == false
+      return 'device lacks int8 cooperative-matrix support (CITRON_RDNA4_PREFILL_INT8_CAPABLE=0)' unless int8_capable?(env, device_capable: device_capable)
+      return 'missing CITRON_RDNA4_PREFILL_INT8_VALIDATED=1 acknowledgement' unless env['CITRON_RDNA4_PREFILL_INT8_VALIDATED'] == '1'
+      fmt=(first_format & 255)-32
+      return "gate/up format #{first_format} (index #{fmt}) not in #{label} #{allowed.inspect}" unless allowed.include?(fmt)
+      return "second format #{second_format} (index #{(second_format & 255)-32}) not in #{label}" if second_format!=0 && !allowed.include?((second_format & 255)-32)
+      return 'unsupported INT8 backend'
+    end
+
+    # Phase 2 dense single-matrix INT8 prefill (qwen4_dense_int8_coop). The
+    # dense Q8_0 path plus the Q4_K/Q5_K/IQ4_XS backbone formats keep the
+    # validated per-block scale epilogues of compact_dot.glsl; Q6_K keeps the
+    # FP16 backbone (per-half scales) and the compact routed formats stay on
+    # qwen4_routed_int8_coop. Gated by CITRON_RDNA4_PREFILL_MATH=int8 plus a
+    # dedicated CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED acknowledgement,
+    # independent of the routed FFN acknowledgement.
+    DENSE_INT8_FORMATS = [8, 12, 13, 23].freeze # G_Q8, G_Q4, G_Q5, G_IQ4XS
+    DENSE_INT8_SYMMETRIC_FORMATS = [8, 23].freeze # G_Q8, G_IQ4XS (d-only)
+    DENSE_INT8_FORMAT_CHOICES = {
+      'q8_0' => [8],
+      'iq4_xs' => [23],
+      'q4_k,q5_k' => [12, 13],
+      'symmetric' => [8, 23],
+      'all' => [8, 12, 13, 23]
+    }.freeze
+
+    def self.dense_int8_symmetric_only?(env = ENV)
+      kernel_choice('CITRON_RDNA4_PREFILL_INT8_DENSE_SYMMETRIC_ONLY', %w[0 1], '0', env) == '1'
+    end
+
+    def self.dense_int8_format_allowlist(env = ENV)
+      raw = env['CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS']
+      return nil if raw.nil? || raw.empty?
+      key = raw.strip.downcase
+      choices = DENSE_INT8_FORMAT_CHOICES.keys.join(', ')
+      unless DENSE_INT8_FORMAT_CHOICES.key?(key)
+        raise ArgumentError, "CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS must be one of #{choices}"
+      end
+      DENSE_INT8_FORMAT_CHOICES[key]
+    end
+
+    def self.dense_int8_allowlist_label(env = ENV)
+      raw = env['CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS']
+      return 'CITRON_RDNA4_PREFILL_INT8_DENSE_FORMATS' if raw && !raw.empty?
+      dense_int8_symmetric_only?(env) ? 'DENSE_INT8_SYMMETRIC_FORMATS' : 'DENSE_INT8_FORMATS'
+    end
+
+    def self.dense_int8_allowed_formats(env = ENV)
+      allow = dense_int8_format_allowlist(env)
+      return allow if allow
+      dense_int8_symmetric_only?(env) ? DENSE_INT8_SYMMETRIC_FORMATS : DENSE_INT8_FORMATS
+    end
+
+    def self.dense_int8_unsupported_reason(first_format, env = ENV, device_capable: nil)
+      return nil if dense_int8_shader(first_format, env, device_capable: device_capable)
+      return 'device lacks native int8 cooperative-matrix support (shaderInt8 + 16x16x16 int8->int32 + wave32)' if device_capable == false
+      return 'device lacks int8 cooperative-matrix support (CITRON_RDNA4_PREFILL_INT8_CAPABLE=0)' unless int8_capable?(env, device_capable: device_capable)
+      return 'missing CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED=1 acknowledgement' unless env['CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED'] == '1'
+      allowed = dense_int8_allowed_formats(env)
+      label = dense_int8_allowlist_label(env)
+      fmt = (first_format & 255) - 32
+      return "dense format #{first_format} (index #{fmt}) not in #{label} #{allowed.inspect}" unless allowed.include?(fmt)
+      return 'dense INT8 requires CITRON_RDNA4_PREFILL_INT8_BACKEND=coop' unless int8_backend(env) == 'coop'
+      'prefill math is not int8'
+    end
+
+    def self.dense_int8_shader(first_format, env = ENV, device_capable: nil)
+      return nil unless prefill_math(env) == 'int8'
+      return nil unless int8_capable?(env, device_capable: device_capable)
+      return nil unless env['CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED'] == '1'
+      fmt = (first_format & 255) - 32
+      return nil unless dense_int8_allowed_formats(env).include?(fmt)
+      return nil unless int8_backend(env) == 'coop'
+      'qwen4_dense_int8_coop'
+    end
+
     def self.kernel_choice(key, choices, default, env = ENV)
       value = env.fetch(key,default)
       raise ArgumentError, "#{key} must be one of #{choices.join(', ')}" unless choices.include?(value)

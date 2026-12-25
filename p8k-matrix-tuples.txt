@@ -1,0 +1,25 @@
+device=AMD Radeon RX 9070 (RADV GFX1201) index=1
+KHR_matrix=1 EXT_float8=1
+matrix=1 shaderInt8=1 storage8=1 subgroupControl=1
+tuple_count=20
+M=16 N=16 K=16 A=1000491002 B=1000491002 C=1 R=1 scope=3 saturating=0
+M=16 N=16 K=16 A=1000491002 B=1000491003 C=1 R=1 scope=3 saturating=0
+M=16 N=16 K=16 A=1000491003 B=1000491002 C=1 R=1 scope=3 saturating=0
+M=16 N=16 K=16 A=1000491003 B=1000491003 C=1 R=1 scope=3 saturating=0
+M=16 N=16 K=16 A=7 B=7 C=9 R=9 scope=3 saturating=0
+M=16 N=16 K=16 A=7 B=7 C=5 R=5 scope=3 saturating=0
+M=16 N=16 K=16 A=7 B=7 C=5 R=5 scope=3 saturating=1
+M=16 N=16 K=16 A=7 B=3 C=9 R=9 scope=3 saturating=0
+M=16 N=16 K=16 A=7 B=3 C=5 R=5 scope=3 saturating=0
+M=16 N=16 K=16 A=7 B=3 C=5 R=5 scope=3 saturating=1
+M=16 N=16 K=16 A=3 B=7 C=9 R=9 scope=3 saturating=0
+M=16 N=16 K=16 A=3 B=7 C=5 R=5 scope=3 saturating=0
+M=16 N=16 K=16 A=3 B=7 C=5 R=5 scope=3 saturating=1
+M=16 N=16 K=16 A=3 B=3 C=9 R=9 scope=3 saturating=0
+M=16 N=16 K=16 A=3 B=3 C=5 R=5 scope=3 saturating=0
+SIGNED_INT8_INT32_SUBGROUP_TUPLE
+M=16 N=16 K=16 A=3 B=3 C=5 R=5 scope=3 saturating=1
+M=16 N=16 K=16 A=0 B=0 C=0 R=0 scope=3 saturating=0
+M=16 N=16 K=16 A=1000141000 B=1000141000 C=1000141000 R=1000141000 scope=3 saturating=0
+M=16 N=16 K=16 A=0 B=0 C=1 R=1 scope=3 saturating=0
+M=16 N=16 K=16 A=1000141000 B=1000141000 C=1 R=1 scope=3 saturating=0

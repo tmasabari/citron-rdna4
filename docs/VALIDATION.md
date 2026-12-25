@@ -16,6 +16,48 @@ This is the normative acceptance contract. [State](STATE.md) records what has pa
 
 A 128K ordinary smoke is historical evidence only. No XTX physical validation is required for the RX 9070-only beta. See [project scope](PROJECT.md) for performance policy.
 
+## P8K INT8 production validation status (2026-12-20)
+
+The compiler/environment and routed-kernel correctness gates are closed on physical
+RX 9070 hardware: ENV01–ENV04 passed (12/12 smoke; 9/9 native INT8 coop-mat
+primitive cases exact, 0 mismatches + `--self-test-negative`), and the v2 K64
+register-fragment routed shader (`shaders/qwen4_routed_int8_coop.comp`, zero
+`coopMatStore` / `tilebuf` / `hvals`, 18,176 B LDS, `shared uint` staging, compact
+`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S`) passed **24/24** GPU equivalence cases
+against the independent CPU quantization reference (`max_q8_diff=0`). Runtime
+hardware capability enforcement (`citron_int8_coop_capable` / `Compute.int8_coop_capable?`,
+FIX09/FIX10) and end-to-end matched server validation (`diagnostics/p8k-rx9070-validate.sh`,
+`GSQ-RCO-IQ3_XXS`, `32768:4096`, `REPS=3`) executed native INT8 with **zero fallbacks**
+(`int8_selected_count: 192`, `fallbacks: []`, `greedy_exact_match: true`, 128K health
+check PASS, VRAM guard OOM rejection + fresh-process completion recovery PASS) and
+outperformed FP16 WMMA (**3,840.0** vs **3,779.8 tok/s** at 8,215 tokens; **3,931.4**
+vs **3,876.6 tok/s** at 16,407 tokens). What remains OPEN (FP16 stays production
+default; no gate is waived): the **8,000 tok/s** cold 8K–16K target (requires extending
+INT8 coop-mat to `shaders/qwen4_dense_wmma.comp` plus `qwen4_delta_wave` /
+`qwen4_sparse_gated`), warmed `max_tokens: 128` decode regression check (`<= 2%`),
+DFlash2 under INT8, and full memory-attribution certification. These are
+production-candidate blockers, not beta R0–R6 gate changes.
+
+### Phase 2 dense INT8 prefill (2026-12-24 — static only; physical validation pending)
+
+`shaders/qwen4_dense_int8_coop.comp` extends native INT8 coop-mat to the dense
+Q8_0 and Q4_K/Q5_K/IQ4_XS single-matrix prefill slots — the first slice of the
+8,000 tok/s blocker above. It is **not** a release gate and changes no default:
+
+- Enable only with `CITRON_RDNA4_PREFILL_MATH=int8`,
+  `CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED=1`, native int8 coop capability
+  (`CITRON_RDNA4_PREFILL_INT8_CAPABLE=1` / `Compute.int8_coop_capable?`) and
+  `CITRON_RDNA4_PREFILL_BACKBONE=128`. Q6_K and the five compact routed
+  formats keep their FP16/routed-INT8 paths.
+- Static reproduction (no GPU): `bash diagnostics/scripts/step2_phase2_prefill.sh .`
+  (glslc compile + spirv-val + policy unit tests + hygiene grep).
+- Physical acceptance before any claim: matched `diagnostics/p8k-rx9070-validate.sh`
+  runs on `GSQ-RCO-IQ3_XXS` with `greedy_exact_match: true`, `max_q8_diff=0`
+  against the CPU reference, warmed `max_tokens: 128` decode regression ≤2%,
+  DFlash2 (`--dflash2-width 8 --dflash2-confidence 0.35 --no-dflash2-adaptive`),
+  128K health, and the 512 MiB VRAM guard + same-process OOM recovery. Until
+  then FP16 remains the production default and dense INT8 remains experimental.
+
 ## R2 correctness and priority
 
 Prioritize user impact over numerical equivalence. This policy applies to the ordinary beta only.
