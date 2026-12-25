@@ -77,8 +77,8 @@ void main() {
         [[unroll]] for(uint k8=0;k8<8;k8++) w_tile[at+k8]=quant.codes[k8];
         wfac[(tid%2)*TILE+r]=asymmetric ? quant.factors : vec2(quant.d,0.0);
         uint q=p.qx+((token+r)*blocks+kb)*10;
-        ascale[(tid%2)*TILE+token+r]=uintBitsToFloat(w[q]);
-        act_sum[(tid%2)*TILE+token+r]=w[q+9];
+        ascale[(tid%2)*TILE+r]=uintBitsToFloat(w[q]);
+        act_sum[(tid%2)*TILE+r]=w[q+9];
         [[unroll]] for(uint k8=0;k8<8;k8++) a_tile[at+k8]=w[q+1+k8];
         barrier();
 

@@ -218,6 +218,38 @@ the best measured FP16 prefill remains ~3.85K tok/s at 32K/4096.
   required before any performance or correctness claim; FP16 remains the
   production default and no beta gate is closed by this change.
 
+## Dense INT8 GPU verification — 2026-12-25 (FAIL, blocker)
+
+Tested the patch's `qwen4_dense_int8_coop` path on the physical RX 9070
+(RADV 26.2.4, gfx1201, `--gpu 1`) with the pinned tested weights:
+`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`
+(sha256 `6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033`)
+and the adjacent PLE shard
+`Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf` (sha256
+`419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`),
+32K context / 4096 prefill batch, FP16 vs INT8-dense
+(`CITRON_RDNA4_PREFILL_MATH=int8` + `CITRON_RDNA4_PREFILL_INT8_DENSE_VALIDATED=1`,
+routed ack unset). Note: `radiance.yaml` names a `.rad` model, which is
+Radiance-native and not readable by Citron; the documented GGUF pair above was
+used instead (hashes match docs/GUIDE.md). Evidence: `build/beta-dense-20261225/`.
+
+- Dense kernel selected for Q4_K/Q8_0/IQ4_XS/Q5_K dense tensors; Q6_K
+  (format 14) and routed gate/up fall back as expected (routed ack unset).
+- Short prompts are byte-identical to FP16 (5–10 token functional cases).
+- **BLOCKER:** prompts of 512+ tokens return a degenerate repeated token
+  (`"!"`×24) on the INT8-dense server, while FP16 and an INT8-no-ack control
+  (same server, `MATH=int8`, no acknowledgements) produce coherent text at the
+  same sizes. 512/1024/2048/8192/16384 all garbage on INT8-dense;
+  128–151 tokens coherent. Prefill throughput measured higher on INT8-dense
+  (4005/4729 vs 3299/3681 tok/s at 8K/16K, single runs), but the outputs are
+  not equivalent, so the speed is not usable.
+- The failure is specific to the dense acknowledgement path, not the model,
+  server or `RADV_DEBUG=shaders` setup. The patch's one-line LDS indexing fix
+  is not sufficient on its own; a dedicated dense-vs-FP16 equivalence harness
+  and dispatch/workspace/grid inspection are required before any claim.
+- No beta gate changed; FP16 remains the production default and the dense path
+  must stay unenabled until this is fixed.
+
 ## Evidence and work tracking
 
 - [Full release ledger at the final PR #13 source tree](https://github.com/tmasabari/citron-rdna4/blob/83dea1ba76c84471843b6fde40f2bdd94b96dd19/docs/release/STATUS.md): exact fixtures, hashes, timings, source distinctions, unsuccessful runs, and limitations. Preserve the record; do not copy its chronological narrative into this file.
